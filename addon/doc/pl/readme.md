@@ -1,6 +1,6 @@
 # Apollo 2 dla NVDA
 
-Wersja testowa 0.1.107-test1 obsługuje syntezatory Dolphin Apollo 2, PC 2 Card i Juno podłączone do portu szeregowego. Powstała na podstawie wersji 0.1.106 i zmian Kamila Żaka z wersji 0.1.106.8. Kamil opracował między innymi obsługę przejściówek USB, test połączenia, odczyt listy języków, polskie tłumaczenie i symulator.
+Wersja 0.1.107 obsługuje syntezatory Dolphin Apollo 2, PC 2 Card i Juno podłączone do portu szeregowego. Powstała na podstawie wersji 0.1.106 i zmian Kamila Żaka z wersji 0.1.106.8. Kamil opracował między innymi obsługę przejściówek USB, test połączenia, odczyt listy języków, polskie tłumaczenie i symulator.
 
 ## Pierwsze połączenie
 

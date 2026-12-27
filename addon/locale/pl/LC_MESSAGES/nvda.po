@@ -1,9 +1,9 @@
 # Polish translation for Apollo 2. Original catalog: Kamil Żak (0.1.106.8).
-# Updated for the integrated test build.
+# Updated for Apollo 2 0.1.107.
 msgid ""
 msgstr ""
-"Project-Id-Version: apollo2 0.1.107-test1\n"
-"PO-Revision-Date: 2026-12-27 17:36+0100\n"
+"Project-Id-Version: apollo2 0.1.107\n"
+"PO-Revision-Date: 2026-12-27 18:04+0100\n"
 "Last-Translator: Apollo 2 contributors\n"
 "Language-Team: Polish\n"
 "Language: pl\n"
@@ -255,5 +255,5 @@ msgstr "Sterownik syntezatora Dolphin Apollo 2 (wersja współczesna)"
 msgid "Adds support for Dolphin Apollo 2 / PC 2 Card / Juno serial speech synthesizers."
 msgstr "Obsługuje syntezatory mowy Dolphin Apollo 2, PC 2 Card i Juno podłączone do portu szeregowego."
 
-msgid "Test build: USB serial adapters, verified detection, accurate speech indexes and Polish language support."
-msgstr "Wersja testowa: obsługa przejściówek USB, rozpoznawanie Apollo, synchronizacja mowy z indeksami i obsługa języka polskiego."
+msgid "USB serial adapter support, Apollo detection, speech index synchronization and Polish language support."
+msgstr "Obsługa przejściówek USB, rozpoznawanie Apollo, synchronizacja mowy z indeksami i obsługa języka polskiego."

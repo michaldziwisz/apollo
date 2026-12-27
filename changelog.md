@@ -1,10 +1,13 @@
-## 0.1.107-test1
+## 0.1.107
 
-- Integrate Kamil Żak’s 0.1.106.8 changes: USB adapters and software RTS, remembered connection hints, shared discovery and background tests, ROM list parsing, Polish translation and typography, continuous-reading work, and an isolated device simulator.
-- Require a complete index frame before using a port. Retain the voice hint and legacy digit query. Respect manual port selection and discard obsolete test results.
-- Keep continuous reading experimental and off by default. Poll more frequently when enabled, without moving public indexes ahead of speech. Cancel incomplete speech on serial failure so the next request can start.
-- Read ROM information again on reconnect. Keep manual settings, confirm the active language before Polish number conversion, keep fraction separators and filter commands after normalization.
-- Include English and Polish help. Hardware, adapter timing and the live NVDA interface still require testing.
+- Support software RTS switching for USB serial adapters, including Prolific. Remember the last working port and RTS mode. When a port is selected manually, check only that port.
+- Run the connection test in the background. Both the test and the driver now require a complete Apollo indexing reply before sending speech and support the older `@1?` and `@1+` commands.
+- Keep NVDA’s reading position in sync with speech. The experimental fluent reading option checks progress more often and is off by default.
+- Cancel incomplete speech after a serial error so the next reading command can start after reconnection.
+- Refresh the language list on reconnect, preserve manual ROM selection and apply Polish number conversion only when the device confirms Polish is active. Preserve fractions and handle typographic characters safely.
+- Add a Polish interface and Polish help, and include a device simulator in the test suite.
+
+Thanks to Kamil Żak for his contributions to this release.
 
 ## 0.1.106
 

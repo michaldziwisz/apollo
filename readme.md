@@ -2,9 +2,9 @@
 
 NVDA synthesizer driver for Dolphin Apollo 2 / PC 2 Card / Juno (serial).
 
-## Status
+## Version 0.1.107
 
-Version 0.1.107-test1 is a test build, not a stable release. It integrates Kamil Żak’s 0.1.106.8 work on serial adapters, connection testing, ROM detection, continuous reading, Polish translation and the device simulator. The integration changes detection, speech timing, recovery and text conversion. Test it with a backup speech synthesizer available.
+This release includes Kamil Żak’s work on USB serial adapters, background connection tests, ROM detection, continuous reading, Polish translation and the device simulator. It also improves device identification, speech synchronization, recovery after disconnection and text conversion. Keep a working software synthesizer available when setting up Apollo.
 
 ## Build (from source)
 
