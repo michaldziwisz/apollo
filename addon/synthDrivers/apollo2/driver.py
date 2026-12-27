@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import queue
-import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -10,6 +9,7 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 import addonHandler
+import serial
 from autoSettingsUtils.driverSetting import BooleanDriverSetting, DriverSetting
 from autoSettingsUtils.utils import StringParameterInfo
 from logHandler import log
@@ -28,7 +28,8 @@ from .formants import (
 	get_formant_commands_from_deltas,
 	get_formant_diff_commands,
 )
-from .indexing import decode_index_counter, decode_swapped_hex_byte
+from .connection import find_apollo, port_sort_key
+from .indexing import decode_swapped_hex_byte, is_index_counter, remaining_marks
 from .protocol import (
 	CR as _CR,
 	INDEX_ENABLE_COMMAND,
@@ -42,19 +43,13 @@ from .text import encode_text, sanitize_text
 addonHandler.initTranslation()
 
 try:
-	import serial  # type: ignore[import-not-found]
-	from serial import rs485  # type: ignore[import-not-found]
-except ImportError:
-	from . import cserial as serial  # type: ignore[no-redef]
-	from .cserial import rs485  # type: ignore[no-redef]
-
-try:
 	import languageHandler  # type: ignore[import-not-found]
 except ImportError:
 	languageHandler = None  # type: ignore[assignment]
 
 
-_DEFAULT_PORT = "COM3"
+# The manual describes 4 slots, but the unit this was measured on lists 7 entries.
+_ROM_SLOTS = ("1", "2", "3", "4", "5", "6", "7")
 _AUTO_PORT = "auto"
 _AUTO_SETTING = "auto"
 _PRESERVE_SETTING = "preserve"
@@ -67,12 +62,21 @@ _SUPPORTED_BAUD_RATES = (9600,)
 # If the configured port is wrong (or the device is missing), failing fast prevents NVDA
 # from going silent and lets it keep using the previously selected synthesizer.
 _INITIAL_CONNECT_MAX_SECONDS = 4.0
-_BAUD_RATE_TO_APOLLO_SELECTOR: dict[int, str] = {9600: "3"}
-_INDEX_POLL_INTERVAL_SECONDS = 0.10
+# Pause between an index reply and the next query. Waiting for the reply, instead of using a fixed
+# schedule, adapts to adapters with very different latency.
+_INDEX_POLL_INTERVAL_SECONDS = 0.06
+_FLUENT_POLL_INTERVAL_SECONDS = 0.02
+_INDEX_STALL_MIN_SECONDS = 12.0
+_INDEX_REPLY_TIMEOUT_SECONDS = 0.25
+# Give up on a connection which stopped answering in the middle of speech (device switched off).
+_UNANSWERED_POLLS_LIMIT = 12
+# An idle report straight after sending text means "not started yet", not "finished".
+_SPEECH_START_GRACE_SECONDS = 0.35
 _ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS = 5.0
 _ROM_INFO_REQUEST_TIMEOUT_SECONDS = 2.0
-_Y_BAUD_SWITCH_MAX_SECONDS = 1.5
-_Y_BAUD_SWITCH_PROBE_TIMEOUT_SECONDS = 0.25
+_ROM_INFO_CONNECT_TIMEOUT_SECONDS = 0.6
+# Repeated scans must not keep unrelated serial devices busy while Apollo is switched off.
+_CONNECT_BACKOFF_MAX_SECONDS = 3.0
 # Smaller chunks improve responsiveness when cancelling speech (more frequent generation checks)
 # while staying well within typical USB-serial driver buffering.
 _WRITE_CHUNK_SIZE = 64
@@ -233,11 +237,16 @@ _FORMANT_DELTA_UI_DEFAULT_MAX_ABS = 50
 # temporarily stall speech while the write thread waited for the debounce window.
 _FORMANT_SYNC_DEBOUNCE_SECONDS = 0.0
 _DELAYED_CHARACTER_DESCRIPTION_BREAK_MS = 1000
-_DRIVER_CONFIG_VERSION = 2
+_DRIVER_CONFIG_VERSION = 3
 
 _INTERNAL_DONE_INDEX = -1
 _NVDA_STARTUP_ANNOUNCE_WINDOW_SECONDS = 30.0
 _nvdaStartupAnnounced = False
+
+
+# Commands are bytes, text is paired with its expansion setting, None is a mark.
+# Encode only after the actual port, command variant and ROM have been selected.
+_SpeechPart = bytes | tuple[str, bool] | None
 
 
 @dataclass(frozen=True)
@@ -251,10 +260,9 @@ class _WriteItem:
 	isSettingsSync: bool = False
 	isFormantSync: bool = False
 	isMute: bool = False
-
-
-def _is_hex_digit_byte(b: bytes) -> bool:
-	return bool(b) and b[0] in b"0123456789abcdefABCDEF"
+	hasText: bool = False
+	parts: tuple[_SpeechPart, ...] = ()
+	isPoll: bool = False
 
 
 @dataclass(frozen=True)
@@ -436,8 +444,9 @@ class SynthDriver(BaseSynthDriver):
 		),
 		BooleanDriverSetting(
 			"hypermode",
-			# Translators: Label for a setting in the voice settings dialog.
-			_("&Hypermode"),
+			# Translators: Label for a setting in the voice settings dialog. Speaks only content words,
+			# as in a telegram. Measured to work with English and German ROMs, but not with Polish.
+			_("&Hypermode (content words only, depends on ROM)"),
 			defaultVal=False,
 		),
 		BooleanDriverSetting(
@@ -481,7 +490,13 @@ class SynthDriver(BaseSynthDriver):
 			"rom",
 			# Translators: Label for a setting in the voice settings dialog.
 			_("&ROM slot"),
-			defaultVal="1",
+			defaultVal=_AUTO_SETTING,
+		),
+		BooleanDriverSetting(
+			"fluentReading",
+			# Translators: Label for a setting in the voice settings dialog.
+			_("F&luent continuous reading (experimental)"),
+			defaultVal=False,
 		),
 		DriverSetting(
 			"sentencePause",
@@ -546,17 +561,14 @@ class SynthDriver(BaseSynthDriver):
 		self._writeStateLock = threading.Lock()
 		self._isWritingSpeech = False
 		self._connectLock = threading.Lock()
+		self._probeStop = threading.Event()
 		self._connectThread: Optional[threading.Thread] = None
 		self._lastConnectErrorLogTime = 0.0
 		self._lastConnectFailureReason = ""
-		self._lastIndexResponseTime = 0.0
-		self._pendingApplyBaudRate = False
-		self._pendingApplyBaudRateTarget: Optional[int] = None
 		self._connectBackoffUntil = 0.0
+		self._connectFailureCount = 0
 		self._serialWriteTimeoutCount = 0
-		# Indexing commands (used for Say All / speech cancellation). Earlier driver versions found
-		# that the "@1?" / "@1+" variant could result in stray "1" announcements, so we stick to
-		# the "@I?" / "@I+" form.
+		# Use digit 1 only when the letter I did not work during detection.
 		self._indexQueryCommand = INDEX_QUERY_COMMAND
 		self._indexEnableCommand = INDEX_ENABLE_COMMAND
 		self._indexMarkCommand = INDEX_MARK_COMMAND
@@ -574,9 +586,17 @@ class SynthDriver(BaseSynthDriver):
 		self._stopEvent = threading.Event()
 		self._cancelGeneration = 0
 
-		self._indexLock = threading.Lock()
+		self._indexLock = threading.RLock()
+		self._failedGeneration: Optional[int] = None
+		self._idleReports = 0
+		self._progressDeadline = 0.0
+		self._trailingMarks = 1
 		self._pendingIndexes: deque[int] = deque()
+		self._polledForSpeech = False
 		self._isSpeaking = False
+		self._pollReply = threading.Event()
+		self._unansweredPolls = 0
+		self._speechStartGraceUntil = 0.0
 
 		self._pollSuspendLock = threading.Lock()
 		self._pollSuspendUntil = 0.0
@@ -584,6 +604,9 @@ class SynthDriver(BaseSynthDriver):
 		self._romInfoLock = threading.Lock()
 		self._romInfoBySlot: dict[str, _RomSlotInfo] = {}
 		self._romInfoLastRequest = 0.0
+		self._retryRomInfo = False
+		self._activeRom: Optional[str] = None
+		self._romReply = threading.Event()
 
 		self._rate = 3
 		self._pitch = 8
@@ -609,11 +632,14 @@ class SynthDriver(BaseSynthDriver):
 		# Revision marker for soft reset requests to avoid races between the UI thread (changing settings)
 		# and the write thread clearing the flag after a sync.
 		self._softResetRequestedRevision = 0
-		self._rom = "1"
+		self._rom = _AUTO_SETTING
+		self._fluentReading = False
 		self._announceNvdaStartup = True
 		self._driverInitTime = time.monotonic()
 		self._didInitialConnectCheck = False
+		self._profileEpoch = 0
 		self._lastDetectedPort: Optional[str] = None
+		self._lastRtsMode: Optional[str] = None
 		self._isLoadingSettings = False
 
 		self._writeThread = threading.Thread(
@@ -637,13 +663,28 @@ class SynthDriver(BaseSynthDriver):
 		)
 		self._indexPollThread.start()
 
-	def loadSettings(self):
+	def initSettings(self):
+		# NVDA saves defaults instead of calling loadSettings on the very first use.
+		# Probe in both paths and stop our threads if NVDA must fall back to another synth.
+		self._isLoadingSettings = True
+		try:
+			super().initSettings()
+			if not self._didInitialConnectCheck:
+				self.loadSettings()
+		except Exception:
+			self.terminate()
+			raise
+		finally:
+			self._isLoadingSettings = False
+
+	def loadSettings(self, onlyChanged: bool = False):
 		# While NVDA is applying profile values, suppress background connection attempts and serial writes.
 		# This prevents a failed synth switch (wrong port/device missing) from leaving background threads
 		# attempting to connect and holding the COM port.
 		self._isLoadingSettings = True
 		try:
-			super().loadSettings()
+			self._profileEpoch += 1
+			super().loadSettings(onlyChanged=onlyChanged)
 			# Load a cached auto-detect hint (if present). This lets "Auto (detect)" avoid scanning.
 			try:
 				import config  # type: ignore[import-not-found]
@@ -672,14 +713,16 @@ class SynthDriver(BaseSynthDriver):
 							except Exception:
 								pass
 
+					if configVersion < _DRIVER_CONFIG_VERSION:
 						try:
 							driverSection["driverConfigVersion"] = str(_DRIVER_CONFIG_VERSION)
 						except Exception:
 							pass
 
 				cachedPort = driverSection.get("lastDetectedPort") if driverSection else None
-				if cachedPort:
-					self._lastDetectedPort = str(cachedPort)
+				self._lastDetectedPort = str(cachedPort) if cachedPort else None
+				cachedMode = driverSection.get("lastRtsMode") if driverSection else None
+				self._lastRtsMode = str(cachedMode) if cachedMode else None
 			except Exception:
 				pass
 		finally:
@@ -744,6 +787,9 @@ class SynthDriver(BaseSynthDriver):
 		isSettingsSync: bool = False,
 		isFormantSync: bool = False,
 		isMute: bool = False,
+		hasText: bool = False,
+		parts: tuple[_SpeechPart, ...] = (),
+		isPoll: bool = False,
 	) -> None:
 		if not self._stopEvent.is_set():
 			self._writeQueue.put(
@@ -757,6 +803,9 @@ class SynthDriver(BaseSynthDriver):
 					isSettingsSync=isSettingsSync,
 					isFormantSync=isFormantSync,
 					isMute=isMute,
+					hasText=hasText,
+					parts=parts,
+					isPoll=isPoll,
 				),
 			)
 
@@ -764,15 +813,29 @@ class SynthDriver(BaseSynthDriver):
 		with self._serialLock:
 			return self._serial
 
-	def _disconnect(self) -> None:
-		# Ensure we never close the port while another thread is in the middle of a write/flush.
+	def _disconnect(self, expected=None) -> None:
+		# An error from a closing handle must not take down its replacement.
 		with self._serialIoLock:
 			with self._serialLock:
 				ser = self._serial
+				if expected is not None and ser is not expected:
+					return
 				self._serial = None
-		self._needsSoftReset = True
-		self._formantDeltasApplied = [0] * 10
-		self._requireSettingsSync()
+				self._probeStop.set()
+				self._probeStop = threading.Event()
+				with self._romInfoLock:
+					self._romInfoBySlot.clear()
+					self._activeRom = None
+					self._romInfoLastRequest = 0.0
+				self._romReply.set()
+				self._needsSoftReset = True
+				self._formantDeltasApplied = [0] * 10
+				self._requireSettingsSync()
+			with self._indexLock:
+				interrupted = self._cancelGeneration if self._pendingIndexes else None
+				self._clearIndexes()
+		if interrupted is not None:
+			self._failSpeech(interrupted)
 		if ser is not None:
 			# Abort any in-flight I/O so close doesn't block and pending writes don't delay later speech.
 			try:
@@ -791,45 +854,17 @@ class SynthDriver(BaseSynthDriver):
 				ser.close()
 			except Exception:
 				log.debugWarning("Failed to close Apollo serial port", exc_info=True)
-		self._clearIndexes()
 
-	def _probeIndexResponse(self, ser: serial.Serial, *, timeout: float = 0.35) -> bool:  # type: ignore[misc]
-		before = self._lastIndexResponseTime
-		with self._serialIoLock:
-			try:
-				ser.write(self._indexQueryCommand)
-				try:
-					ser.flush()
-				except Exception:
-					pass
-			except Exception:
-				return False
-		deadline = time.monotonic() + timeout
-		while time.monotonic() < deadline and not self._stopEvent.is_set():
-			if self._lastIndexResponseTime > before:
-				return True
-			time.sleep(0.01)
-		return False
+	@staticmethod
+	def _writeFull(ser, data: bytes) -> None:
+		if ser.write(data) != len(data):
+			raise OSError("Incomplete serial write to Apollo")
 
-	def _initPort(self, ser: serial.Serial) -> None:  # type: ignore[misc]
-		# Reset and enable indexing (used for continuous reading / say all).
-		with self._serialIoLock:
-			try:
-				ser.write(_MUTE)
-				try:
-					ser.flush()
-				except Exception:
-					pass
-			except Exception:
-				log.debugWarning("Apollo serial write failed", exc_info=True)
-			try:
-				ser.write(self._indexEnableCommand)
-				try:
-					ser.flush()
-				except Exception:
-					pass
-			except Exception:
-				log.debugWarning("Apollo serial write failed", exc_info=True)
+	def _initPort(self, ser) -> None:
+		self._indexQueryCommand = ser.index_query
+		self._indexEnableCommand = self._indexMarkCommand = ser.index_query[:2] + b"+ "
+		self._writeFull(ser, _MUTE)
+		self._writeFull(ser, self._indexEnableCommand)
 
 	def _queueSettingsSync(self) -> None:
 		if self._stopEvent.is_set() or not self._needsSettingsSync:
@@ -858,658 +893,132 @@ class SynthDriver(BaseSynthDriver):
 		self._formantSyncQueued = True
 		self._queueWrite(b"", cancelable=False, isFormantSync=True)
 
+	def _getCandidatePorts(self) -> list[tuple[str, str]]:
+		"""Return (port, description) pairs worth checking."""
+		requested = (self._port or "").strip() or _AUTO_PORT
+		started = time.monotonic()
+		entries, source = _enumerateSerialPortsBounded()
+		log.info(
+			f"Apollo: serial-port enumeration took {time.monotonic() - started:.3f}s via {source}; "
+			f"{'unavailable' if entries is None else len(entries)}"
+		)
+		if requested != _AUTO_PORT:
+			# A manual choice is a restriction, not a hint. Preserve the adapter description.
+			return [(requested, dict(entries or ()).get(requested, ""))]
+		if entries is None:
+			return [(self._lastDetectedPort, "")] if self._lastDetectedPort else []
+		return list(entries)
+
+	def _rememberConnection(self, ser, profileEpoch: int) -> None:
+		"""Update only the current profile, without forcing a global NVDA save."""
+		def remember():
+			if self._getSerial() is not ser or profileEpoch != self._profileEpoch or self._stopEvent.is_set():
+				return
+			try:
+				import config  # type: ignore[import-not-found]
+
+				section = config.conf["speech"][self.name]
+				if (ser.port, ser.rts_mode) != (section.get("lastDetectedPort"), section.get("lastRtsMode")):
+					section["lastDetectedPort"] = ser.port
+					section["lastRtsMode"] = ser.rts_mode
+				self._lastDetectedPort = ser.port
+				self._lastRtsMode = ser.rts_mode
+			except Exception:
+				log.debugWarning("Apollo: could not remember the detected port", exc_info=True)
+
+		if threading.current_thread() is threading.main_thread():
+			remember()
+		else:
+			try:
+				import queueHandler
+			except ImportError:
+				remember()
+			else:
+				queueHandler.queueFunction(queueHandler.eventQueue, remember)
+
 	def _ensureConnected(self, *, maxDuration: Optional[float] = None) -> bool:
 		with self._connectLock:
-			overallDeadline: Optional[float] = None
-			if maxDuration is not None and maxDuration > 0:
-				overallDeadline = time.monotonic() + maxDuration
-			now = time.monotonic()
-			if now < self._connectBackoffUntil:
-				return False
 			if self._getSerial() is not None:
 				return True
+			if time.monotonic() < self._connectBackoffUntil or self._stopEvent.is_set():
+				return False
 
-			def isPortBusyError(exc: Exception) -> bool:
-				msg = str(exc)
-				return (
-					"PermissionError" in msg
-					or "Access is denied" in msg
-					or "Odmowa dostępu" in msg
-					or "errno 13" in msg
-				)
-
-			connectReasons: list[str] = []
-			sawBusyPortError = False
-			portFallbackDueToMissing = False
-			missingRequestedPort: Optional[str] = None
-			desiredBaudRate = self._baudRate if self._baudRate in _SUPPORTED_BAUD_RATES else _DEFAULT_BAUD_RATE
-			baudTryOrder: list[int] = []
-
-			def addBaud(rate: int) -> None:
-				if rate in _SUPPORTED_BAUD_RATES and rate not in baudTryOrder:
-					baudTryOrder.append(rate)
-
-			# Apollo is most stable at its power-up default 9600 baud. Avoid probing multiple baud rates
-			# during synth switch/startup to reduce false negatives and unexpected behavior.
-			addBaud(desiredBaudRate)
-			addBaud(_DEFAULT_BAUD_RATE)
-			if overallDeadline is None and desiredBaudRate != _DEFAULT_BAUD_RATE:
-				for rate in _SUPPORTED_BAUD_RATES:
-					addBaud(rate)
-
-			def getCandidatePorts() -> tuple[str, ...]:
-				requested = (self._port or "").strip() or _DEFAULT_PORT
-				enumStarted = time.monotonic()
-				log.info(
-					f"Apollo serial-port enumeration starting; main-thread wait limited to "
-					f"{_PORT_ENUMERATION_TIMEOUT_SECONDS:.2f}s"
-				)
-				portEntries, enumerationSource = _enumerateSerialPortsBounded()
-				enumElapsed = time.monotonic() - enumStarted
-				if portEntries is None:
-					log.warning(
-						f"Apollo serial-port enumeration unavailable after {enumElapsed:.3f}s "
-						f"(source={enumerationSource})"
-					)
-					# Preserve the original explicit-port behavior if enumeration is unavailable.
-					# For Auto, a cached successful port is still worth trying without enumeration.
-					cached = (self._lastDetectedPort or "").strip()
-					if requested != _AUTO_PORT:
-						return (requested,)
-					fallback = [cached] if cached else []
-					if _DEFAULT_PORT not in fallback:
-						fallback.append(_DEFAULT_PORT)
-					return tuple(fallback)
-
-				log.info(
-					f"Apollo serial-port enumeration completed in {enumElapsed:.3f}s "
-					f"via {enumerationSource}; {len(portEntries)} port(s)"
-				)
-				candidates = [device for device, _description in portEntries if device]
-				if requested != _AUTO_PORT:
-					# If the configured port no longer exists (e.g. USB replug changed COM number),
-					# fall back to scanning the single enumeration result collected above.
-					if requested in candidates:
-						return (requested,)
-					nonlocal portFallbackDueToMissing
-					nonlocal missingRequestedPort
-					portFallbackDueToMissing = True
-					missingRequestedPort = requested
-
-				# Keep COM ports in numeric order so COM9 is considered before COM10.
-				def _portSortKey(portName: str) -> tuple[int, str]:
-					match = re.fullmatch(r"COM(\d+)", (portName or "").strip(), re.IGNORECASE)
-					return (int(match.group(1)), "") if match else (10**9, (portName or "").lower())
-
-				candidates.sort(key=_portSortKey)
-				# Prefer the last successfully detected port (if any) to avoid scanning.
-				cached = (self._lastDetectedPort or "").strip()
-				if cached and cached in candidates:
-					candidates.remove(cached)
-					candidates.insert(0, cached)
-				if _DEFAULT_PORT not in candidates:
-					candidates.append(_DEFAULT_PORT)
-				seen: set[str] = set()
-				result: list[str] = []
-				for p in candidates:
-					p = (p or "").strip()
-					if not p or p in seen or p == _AUTO_PORT:
-						continue
-					seen.add(p)
-					result.append(p)
-				return tuple(result) if result else (_DEFAULT_PORT,)
-
-			def openSerial(port: str, baudRate: int) -> Optional[serial.Serial]:  # type: ignore[misc]
-				# Keep write timeouts short but realistic: a single chunk must be able to leave the OS
-				# buffer at the current baud rate, otherwise writes will always fail (especially on 300/1200).
-				# This also bounds how long `_serialIoLock` can block other threads.
-				minWriteTimeout = (_WRITE_CHUNK_SIZE * 10) / max(baudRate, 1) + 0.2
-				try:
-					ser = serial.serial_for_url(  # type: ignore[attr-defined]
-						port,
-						baudrate=baudRate,
-						timeout=0.1,
-						write_timeout=minWriteTimeout,
-						rtscts=False,
-						dsrdtr=False,
-						xonxoff=False,
-					)
-					# Apollo uses RTS as a direction/handshake line for 2-way comms.
-					# Use pyserial RS485 mode (RTS high for TX, low for RX) to avoid blocking replies
-					# from the device (indexing, @c? queries, etc.).
-					try:
-						ser.dsrdtr = False
-					except Exception:
-						pass
-					try:
-						ser.rs485_mode = rs485.RS485Settings()
-					except Exception:
-						pass
-					# Keep DTR asserted (common expectation for older serial peripherals).
-					try:
-						ser.dtr = True
-					except Exception:
-						pass
-					try:
-						ser.reset_input_buffer()
-						ser.reset_output_buffer()
-					except Exception:
-						pass
-					return ser
-				except Exception as e:
-					connectReasons.append(f"{port}@{baudRate} open failed: {type(e).__name__}: {e}")
-					nonlocal sawBusyPortError
-					if isPortBusyError(e):
-						sawBusyPortError = True
-					return None
-
-			def closeSerial(ser: Optional[serial.Serial]) -> None:  # type: ignore[misc]
-				if ser is None:
-					return
-				try:
+			with self._serialLock:
+				probeStop = self._probeStop
+				profileEpoch = self._profileEpoch
+				requested = self._port
+			ports = self._getCandidatePorts()
+			if probeStop.is_set():
+				return False
+			# Bounds how long `_serialIoLock` can block other threads, while a whole chunk still fits.
+			writeTimeout = (_WRITE_CHUNK_SIZE * 10) / _DEFAULT_BAUD_RATE + 0.2
+			result = find_apollo(
+				ports,
+				baudrate=_DEFAULT_BAUD_RATE,
+				write_timeout=writeTimeout,
+				max_duration=maxDuration or _INITIAL_CONNECT_MAX_SECONDS,
+				preferred_port=self._lastDetectedPort,
+				preferred_mode=self._lastRtsMode,
+				stop_event=probeStop,
+				log=log,
+			)
+			ser = result.serial
+			if probeStop.is_set() or self._stopEvent.is_set() or (ser and requested not in (_AUTO_PORT, result.port)):
+				if ser is not None:
 					ser.close()
-				except Exception:
-					log.debugWarning("Failed to close Apollo serial port during connect", exc_info=True)
-
-			def openSerialBounded(
-				port: str,
-				baudRate: int,
-				*,
-				timeout: float,
-			) -> Optional[serial.Serial]:  # type: ignore[misc]
-				"""Open a COM port without allowing a broken Windows serial device to stall detection."""
-				state: dict[str, object] = {"abandoned": False, "serial": None}
-				stateLock = threading.Lock()
-				done = threading.Event()
-
-				def worker() -> None:
-					ser = openSerial(port, baudRate)
-					with stateLock:
-						if state["abandoned"]:
-							lateSerial = ser
-						else:
-							state["serial"] = ser
-							lateSerial = None
-					if lateSerial is not None:
-						closeSerial(lateSerial)
-					done.set()
-
-				threading.Thread(target=worker, name="apolloAutoOpen", daemon=True).start()
-				if done.wait(max(0.01, timeout)):
-					with stateLock:
-						return state["serial"]  # type: ignore[return-value]
-				with stateLock:
-					state["abandoned"] = True
-				connectReasons.append(f"{port}@{baudRate} open timed out after {timeout:.3f}s")
-				log.info(f"Apollo auto-detect skipping {port}@{baudRate}: open exceeded {timeout:.3f}s")
-				return None
-
-			def writeAndFlush(ser: serial.Serial, data: bytes) -> bool:  # type: ignore[misc]
-				with self._serialIoLock:
-					try:
-						ser.write(data)
-						try:
-							ser.flush()
-						except Exception:
-							pass
-						return True
-					except Exception:
-						return False
-
-			def probeIndexResponseDirect(
-				ser: serial.Serial,
-				*,
-				command: bytes,
-				timeout: float = 0.35,
-			) -> bool:  # type: ignore[misc]
-				if overallDeadline is not None:
-					remaining = overallDeadline - time.monotonic()
-					if remaining <= 0:
-						return False
-					timeout = min(timeout, remaining)
-				# Probe Apollo indexing without relying on the background read thread.
-				try:
-					ser.reset_input_buffer()
-				except Exception:
-					pass
-				if not writeAndFlush(ser, command):
-					return False
-				deadline = time.monotonic() + timeout
-				while time.monotonic() < deadline and not self._stopEvent.is_set():
-					try:
-						first = ser.read(1)
-					except Exception:
-						return False
-					if not first or first == _NAK:
-						continue
-					if first != b"I":
-						continue
-					try:
-						rest = ser.read(3)
-					except Exception:
-						return False
-					if len(rest) != 3:
-						return False
-					# Validate the response shape to avoid false positives at the wrong baud rate.
-					hexDigits = b"0123456789abcdefABCDEF"
-					if rest[0:1] not in hexDigits or rest[1:2] not in hexDigits:
-						return False
-					if rest[2:3] not in (b"T", b"M", b"t", b"m"):
-						return False
-					return True
+				return False
+			if ser is None:
+				self._connectFailureCount += 1
+				self._lastConnectFailureReason = result.describe()
+				if maxDuration is None:
+					delay = min(_CONNECT_BACKOFF_MAX_SECONDS, 0.5 * 2 ** min(self._connectFailureCount - 1, 8))
+					self._connectBackoffUntil = time.monotonic() + delay
+				# Avoid log spam while the device is switched off.
+				now = time.monotonic()
+				if now - self._lastConnectErrorLogTime > 5.0:
+					self._lastConnectErrorLogTime = now
+					log.error(f"Apollo connection failed (port={self._port}): {self._lastConnectFailureReason}")
 				return False
 
-			def probeSettingResponseDirect(
-				ser: serial.Serial,
-				*,
-				command: bytes,
-				expectedPrefix: bytes,
-				timeout: float = 0.35,
-			) -> bool:  # type: ignore[misc]
-				"""Probe a 3-byte "@c?" response (e.g. @V? -> Vhh)."""
-				if overallDeadline is not None:
-					remaining = overallDeadline - time.monotonic()
-					if remaining <= 0:
-						return False
-					timeout = min(timeout, remaining)
-				try:
-					ser.reset_input_buffer()
-				except Exception:
-					pass
-				# Some firmware variants only process "@c?" queries after a delimiter, so include a
-				# trailing space.
-				if not writeAndFlush(ser, command + b" "):
-					return False
-				deadline = time.monotonic() + timeout
-				while time.monotonic() < deadline and not self._stopEvent.is_set():
-					try:
-						first = ser.read(1)
-					except Exception:
-						return False
-					if not first or first == _NAK:
-						continue
-					if first != expectedPrefix:
-						continue
-					try:
-						rest = ser.read(2)
-					except Exception:
-						return False
-					if len(rest) != 2:
-						return False
-					if not _is_hex_digit_byte(rest[0:1]) or not _is_hex_digit_byte(rest[1:2]):
-						return False
-					return True
-				return False
-
-			def ensureIndexingAndProbe(
-				ser: serial.Serial,
-				*,
-				port: str,
-				baudRate: int,
-			) -> bool:  # type: ignore[misc]
-				probeTimeout = 0.35 if overallDeadline is None else 0.25
-
-				def tryIndexingProbe(*, query: bytes, enable: bytes) -> bool:
-					writeAndFlush(ser, _MUTE)
-					if probeIndexResponseDirect(ser, command=query + b" ", timeout=probeTimeout):
-						self._indexQueryCommand = query
-						self._indexEnableCommand = enable
-						self._indexMarkCommand = enable
-						return True
-					writeAndFlush(ser, enable)
-					if probeIndexResponseDirect(ser, command=query + b" ", timeout=probeTimeout):
-						self._indexQueryCommand = query
-						self._indexEnableCommand = enable
-						self._indexMarkCommand = enable
-						return True
-					return False
-
-				# Use "@I?" / "@I+" for indexing by default (prevents stray "1" announcements on some firmware),
-				# but fall back to "@1?" / "@1+" if that is the variant supported by the device.
-				if tryIndexingProbe(query=self._indexQueryCommand, enable=self._indexEnableCommand):
-					return True
-				if tryIndexingProbe(query=b"@1?", enable=b"@1+ "):
-					log.info("Apollo: using @1?/@1+ indexing command variant.")
-					return True
-				return False
-
-			def trySwitchSynthBaudRate(ser: serial.Serial, *, port: str, currentBaud: int) -> Optional[int]:
-				if overallDeadline is not None and time.monotonic() > overallDeadline:
-					return None
-				# Only try @Y switching when explicitly requested by the user via the one-shot action.
-				if not self._pendingApplyBaudRate:
-					return currentBaud
-				targetBaud = self._pendingApplyBaudRateTarget or desiredBaudRate
-				self._pendingApplyBaudRate = False
-				self._pendingApplyBaudRateTarget = None
-				if targetBaud == currentBaud:
-					log.info(f"Apollo: @Y switch not needed; already at {targetBaud}.")
-					return currentBaud
-				selector = _BAUD_RATE_TO_APOLLO_SELECTOR.get(targetBaud)
-				if selector is None:
-					log.warning(f"Apollo: baud {targetBaud} has no @Y selector; staying at {currentBaud}.")
-					return currentBaud
-
-				log.info(
-					f"Apollo: switching synthesizer baud rate {currentBaud} -> {targetBaud} using @Y (one-shot).",
-				)
-
-				# NOTE: @Y is special: after the command bytes, Apollo expects 5 sync bytes at the new
-				# baud rate to confirm synchronization. If the sync fails, the synth may revert to the
-				# power-up default settings.
-				#
-				# Keep this handshake short: some adapters/firmware combinations can block for multiple
-				# seconds when probing at the wrong baud rate. A long @Y attempt delays speech startup
-				# and feels like NVDA has frozen.
-				handshakeDeadline = time.monotonic() + _Y_BAUD_SWITCH_MAX_SECONDS
-				baudCommands = (
-					# Compact form first (some firmware expects no separators).
-					f"@Yf{selector}N8".encode("ascii", "ignore"),
-					f"@YF{selector}N8".encode("ascii", "ignore"),
-					# Documented form (with separators).
-					f"@Y f {selector} N 8".encode("ascii", "ignore"),
-					f"@Y F {selector} N 8".encode("ascii", "ignore"),
-				)
-				syncPayload = b"\x55" * 5
-
-				switchSucceeded = False
-				prevTimeout = getattr(ser, "timeout", None)
-				prevWriteTimeout = getattr(ser, "write_timeout", None)
-				try:
-					# Reduce timeouts while probing so a failing @Y attempt can't stall NVDA for long.
-					ser.timeout = min(prevTimeout or _Y_BAUD_SWITCH_PROBE_TIMEOUT_SECONDS, _Y_BAUD_SWITCH_PROBE_TIMEOUT_SECONDS)
-					ser.write_timeout = min(
-						prevWriteTimeout or _Y_BAUD_SWITCH_PROBE_TIMEOUT_SECONDS,
-						_Y_BAUD_SWITCH_PROBE_TIMEOUT_SECONDS,
-					)
-				except Exception:
-					pass
-
-				try:
-					for baudCommand in baudCommands:
-						if time.monotonic() > handshakeDeadline:
-							break
-
-						# Ensure the synth is quiet before the @Y handshake.
-						writeAndFlush(ser, _MUTE)
-						time.sleep(0.01)
-						if not writeAndFlush(ser, baudCommand):
-							continue
-
-						try:
-							# Switch the host to the new baud rate immediately after the command bytes are flushed.
-							ser.baudrate = targetBaud
-						except Exception as e:
-							connectReasons.append(
-								f"{port}@{currentBaud} host baud switch to {targetBaud} failed: {type(e).__name__}: {e}",
-							)
-							try:
-								ser.baudrate = currentBaud
-							except Exception:
-								pass
-							return currentBaud
-
-						# Send sync bytes (0x55 == ASCII 'U') as recommended for UART synchronization.
-						if not writeAndFlush(ser, syncPayload):
-							log.warning("Apollo: @Y sync write failed; attempting to recover.")
-
-						# Give the synth a moment to settle before probing.
-						time.sleep(0.05)
-
-						if probeIndexResponseDirect(
-							ser,
-							command=self._indexQueryCommand,
-							timeout=_Y_BAUD_SWITCH_PROBE_TIMEOUT_SECONDS,
-						):
-							switchSucceeded = True
-							break
-
-						# Failed: revert host baud so we can try the next variant / recover.
-						try:
-							ser.baudrate = currentBaud
-						except Exception:
-							pass
-						time.sleep(0.02)
-				finally:
-					try:
-						if prevTimeout is not None:
-							ser.timeout = prevTimeout
-					except Exception:
-						pass
-					try:
-						if prevWriteTimeout is not None:
-							ser.write_timeout = prevWriteTimeout
-					except Exception:
-						pass
-
-				if switchSucceeded:
-					log.info(f"Apollo: synth baud rate switched successfully to {targetBaud}.")
-					return targetBaud
-
-				# Recovery: try to re-probe at the previous baud, then at the power-up default.
-				for fallbackBaud in (currentBaud, _DEFAULT_BAUD_RATE):
-					try:
-						ser.baudrate = fallbackBaud
-					except Exception:
-						continue
-					if ensureIndexingAndProbe(ser):
-						elapsed = _Y_BAUD_SWITCH_MAX_SECONDS - max(0.0, handshakeDeadline - time.monotonic())
-						log.warning(
-							f"Apollo: @Y switch to {targetBaud} failed after ~{elapsed:.1f}s; recovered at {fallbackBaud}.",
-						)
-						return fallbackBaud
-
-				log.error(
-					f"Apollo: @Y switch to {targetBaud} failed and recovery failed; reconnect required.",
-				)
-				return None
-
-			def finalizeConnection(port: str, baudRate: int, ser: serial.Serial) -> bool:  # type: ignore[misc]
-				# If the user selected an explicit port but it has disappeared, switch to Auto (detect)
-				# and remember the detected port. This avoids persistent "Synthesizer error" after a
-				# USB serial adapter is replugged or Windows reassigns COM numbers.
-				if portFallbackDueToMissing and self._port != _AUTO_PORT:
-					originalPort = self._port
-					self._port = _AUTO_PORT
-					self._lastDetectedPort = port
-					log.warning(
-						"Apollo: configured port %s not present; switching to Auto (detect) with lastDetectedPort=%s",
-						originalPort,
-						port,
-					)
-					try:
-						import config  # type: ignore[import-not-found]
-
-						speechSection = config.conf.get("speech") if hasattr(config, "conf") else None
-						if speechSection is not None:
-							driverSection = speechSection.get(self.name)
-							if driverSection is None:
-								speechSection[self.name] = {}
-								driverSection = speechSection.get(self.name)
-							if driverSection is not None:
-								driverSection["port"] = _AUTO_PORT
-								driverSection["lastDetectedPort"] = port
-								try:
-									config.conf.save()
-								except Exception:
-									pass
-					except Exception:
-						pass
-
-				# Ensure the synth is in a known state before letting other threads write.
+			try:
 				self._initPort(ser)
-				self._serialWriteTimeoutCount = 0
+				roms = self._readRomInfo(ser, probeStop)
+			except Exception:
+				log.debugWarning("Apollo port initialization failed", exc_info=True)
+				ser.close()
+				return False
+			with self._serialLock:
+				if self._stopEvent.is_set() or probeStop.is_set() or self._port != requested:
+					ser.close()
+					return False
+				with self._romInfoLock:
+					self._romInfoBySlot = roms
+					self._retryRomInfo = not roms
+					self._activeRom = None
+					self._romInfoLastRequest = time.monotonic()
+				self._connectFailureCount = 0
 				self._connectBackoffUntil = 0.0
-				with self._serialLock:
-					self._serial = ser
-					log.info(
-						"Apollo indexing commands: query=%r enable=%r mark=%r",
-						self._indexQueryCommand,
-						self._indexEnableCommand,
-						self._indexMarkCommand,
-					)
-					if self._port == _AUTO_PORT:
-						log.info(f"Apollo detected on {port} at {baudRate} baud.")
-						# Persist the detected port so "Auto (detect)" can prefer it next time.
-						if port and port != self._lastDetectedPort:
-							self._lastDetectedPort = port
-							try:
-								import config  # type: ignore[import-not-found]
+				self._unansweredPolls = 0
+				self._needsRomSwitch = True
+				self._requireSettingsSync()
+				self._serial = ser
+			log.info(
+				f"Apollo connected on {result.port}, RTS mode {ser.rts_mode}, "
+				f"ROM {self._getEffectiveRom() or 'unchanged'}"
+			)
+			if not probeStop.is_set():
+				self._rememberConnection(ser, profileEpoch)
+			return True
 
-								speechSection = config.conf.get("speech") if hasattr(config, "conf") else None
-								if speechSection is not None:
-									driverSection = speechSection.get(self.name)
-									if driverSection is None:
-										speechSection[self.name] = {}
-										driverSection = speechSection.get(self.name)
-									if driverSection is not None:
-										driverSection["lastDetectedPort"] = port
-										try:
-											config.conf.save()
-										except Exception:
-											pass
-							except Exception:
-								pass
-					else:
-						log.info(f"Apollo connected on {port} at {baudRate} baud.")
-					return True
-
-			candidatePorts = getCandidatePorts()
-			useAutoScan = self._port == _AUTO_PORT or portFallbackDueToMissing or len(candidatePorts) > 1
-
-			if not useAutoScan:
-				# Preserve the original behavior for an explicitly selected, existing COM port.
-				for port in candidatePorts:
-					for baudRate in baudTryOrder:
-						ser = openSerial(port, baudRate)
-						if ser is None:
-							continue
-						if ensureIndexingAndProbe(ser, port=port, baudRate=baudRate):
-							switched = trySwitchSynthBaudRate(ser, port=port, currentBaud=baudRate)
-							if switched is not None:
-								return finalizeConnection(port, switched, ser)
-						connectReasons.append(f"{port}@{baudRate} probe failed")
-						closeSerial(ser)
-			else:
-				# Detect the Apollo with a harmless setting query, not an indexing command.
-				# @V? replies as Vhh and does not enable or select an indexing protocol.
-				retained: list[tuple[str, int, serial.Serial]] = []  # type: ignore[misc]
-
-				def finishDetected(port: str, baudRate: int, ser: serial.Serial) -> bool:  # type: ignore[misc]
-					nonlocal retained
-					for _retainedPort, _retainedBaud, retainedSer in retained:
-						if retainedSer is not ser:
-							closeSerial(retainedSer)
-					# Do not leave closed handles in the deep-pass list.
-					retained = [item for item in retained if item[2] is ser]
-					# Give the device a brief quiet interval after the setting reply, then use the
-					# driver's original indexing handshake on the one confirmed Apollo port.
-					time.sleep(0.08)
-					if not ensureIndexingAndProbe(ser, port=port, baudRate=baudRate):
-						connectReasons.append(f"{port}@{baudRate} identified by @V? but indexing handshake failed")
-						closeSerial(ser)
-						return False
-					switched = trySwitchSynthBaudRate(ser, port=port, currentBaud=baudRate)
-					if switched is None:
-						closeSerial(ser)
-						return False
-					return finalizeConnection(port, switched, ser)
-
-				# If a previous Auto scan found Apollo, give that port a complete fast+deep
-				# @V? attempt before touching unrelated COM ports. If Windows has reassigned
-				# the adapter, this simply fails and the normal scan below finds the new port.
-				priorityPort = (self._lastDetectedPort or "").strip()
-				if priorityPort not in candidatePorts:
-					priorityPort = ""
-				if priorityPort:
-					for baudRate in baudTryOrder[:1]:
-						if overallDeadline is not None and time.monotonic() >= overallDeadline:
-							break
-						log.info(f"Apollo auto-detect priority fast probing {priorityPort}@{baudRate} with @V?")
-						ser = openSerialBounded(priorityPort, baudRate, timeout=0.15)
-						if ser is None:
-							continue
-						time.sleep(0.03)
-						if probeSettingResponseDirect(ser, command=b"@V?", expectedPrefix=b"V", timeout=0.18):
-							log.info(f"Apollo auto-detect identified {priorityPort}@{baudRate} via priority @V?")
-							if finishDetected(priorityPort, baudRate, ser):
-								return True
-						else:
-							log.info(f"Apollo auto-detect priority deep probing retained {priorityPort}@{baudRate} with @V?")
-							if probeSettingResponseDirect(ser, command=b"@V?", expectedPrefix=b"V", timeout=0.40):
-								log.info(f"Apollo auto-detect identified {priorityPort}@{baudRate} via priority deep @V?")
-								if finishDetected(priorityPort, baudRate, ser):
-									return True
-						closeSerial(ser)
-
-				# Fast pass: short @V? query on the remaining available COM ports.
-				for port in candidatePorts:
-					if port == priorityPort:
-						continue
-					if overallDeadline is not None and time.monotonic() >= overallDeadline:
-						break
-					for baudRate in baudTryOrder[:1]:
-						log.info(f"Apollo auto-detect fast probing {port}@{baudRate} with @V?")
-						ser = openSerialBounded(port, baudRate, timeout=0.15)
-						if ser is None:
-							continue
-						time.sleep(0.03)
-						if probeSettingResponseDirect(ser, command=b"@V?", expectedPrefix=b"V", timeout=0.18):
-							log.info(f"Apollo auto-detect identified {port}@{baudRate} via @V?")
-							if finishDetected(port, baudRate, ser):
-								return True
-							retained = [item for item in retained if item[2] is not ser]
-							continue
-						retained.append((port, baudRate, ser))
-
-				# Deep pass: retry @V? on ports that opened successfully, without reopening them.
-				for port, baudRate, ser in list(retained):
-					if overallDeadline is not None and time.monotonic() >= overallDeadline:
-						break
-					log.info(f"Apollo auto-detect deep probing retained {port}@{baudRate} with @V?")
-					if probeSettingResponseDirect(ser, command=b"@V?", expectedPrefix=b"V", timeout=0.40):
-						log.info(f"Apollo auto-detect identified {port}@{baudRate} via deep @V?")
-						if finishDetected(port, baudRate, ser):
-							return True
-						retained = [item for item in retained if item[2] is not ser]
-
-				# Last pass: some Apollo ROMs never answer "@V?" (this is why 0.1.87 moved detection
-				# to the indexing response). Before giving up on a port that opened, try the original
-				# indexing handshake, so the faster "@V?" scan can never lose a device it used to find.
-				for port, baudRate, ser in list(retained):
-					if overallDeadline is not None and time.monotonic() >= overallDeadline:
-						break
-					log.info(
-						f"Apollo auto-detect retrying retained {port}@{baudRate} with the indexing handshake"
-					)
-					if not ensureIndexingAndProbe(ser, port=port, baudRate=baudRate):
-						connectReasons.append(f"{port}@{baudRate} answered neither @V? nor the indexing query")
-						continue
-					log.info(f"Apollo auto-detect identified {port}@{baudRate} via indexing handshake")
-					retained = [item for item in retained if item[2] is not ser]
-					for _retainedPort, _retainedBaud, retainedSer in retained:
-						closeSerial(retainedSer)
-					retained = []
-					switched = trySwitchSynthBaudRate(ser, port=port, currentBaud=baudRate)
-					if switched is None:
-						closeSerial(ser)
-						break
-					return finalizeConnection(port, switched, ser)
-
-				for _port, _baudRate, ser in retained:
-					closeSerial(ser)
-
-			# Avoid log spam when some other NVDA component temporarily grabs the port.
-			now = time.monotonic()
-			if now - self._lastConnectErrorLogTime > 5.0:
-				self._lastConnectErrorLogTime = now
-				reason = "; ".join(connectReasons[-3:])
-				if reason:
-					log.error(f"Apollo connection failed (port={self._port}): {reason}")
-				else:
-					log.error(f"Apollo connection failed (port={self._port})")
-			self._lastConnectFailureReason = "; ".join(connectReasons[-10:])
-			return False
+	def _readRomInfo(self, ser, stopped) -> dict[str, _RomSlotInfo]:
+		"""Read afresh from this handle only. A bare @L can consume the next command."""
+		ser.reset_input_buffer()
+		self._writeFull(ser, b"@L\r")
+		deadline = time.monotonic() + _ROM_INFO_CONNECT_TIMEOUT_SECONDS
+		while time.monotonic() < deadline and not stopped.is_set() and not self._stopEvent.is_set():
+			if ser.read(1) == b"L":
+				return self._parseLanguageList(ser, deadline) or {}
+		return {}
 
 	def _suspendPolling(self, seconds: float) -> None:
 		if seconds <= 0:
@@ -1537,61 +1046,39 @@ class SynthDriver(BaseSynthDriver):
 			generation: int,
 			flush: bool = False,
 		) -> bool:
-			SerialTimeoutException = getattr(serial, "SerialTimeoutException", None)
-
-			def noteWriteTimeout() -> None:
-				self._serialWriteTimeoutCount += 1
-				backoff = min(
-					30.0,
-					_CONNECT_BACKOFF_ON_WRITE_TIMEOUT_SECONDS * (2 ** max(0, self._serialWriteTimeoutCount - 1)),
-				)
-				self._connectBackoffUntil = max(self._connectBackoffUntil, time.monotonic() + backoff)
-
 			if not data:
 				return True
-			if flush:
-				# Serialize the whole write+flush so cancel() can't drop non-cancelable settings bytes
-				# from the OS TX buffer (this would desynchronize formant tuning and other settings).
-				with self._serialIoLock:
-					if cancelable and generation != self._cancelGeneration:
-						return False
-					try:
-						for offset in range(0, len(data), _WRITE_CHUNK_SIZE):
-							chunk = data[offset : offset + _WRITE_CHUNK_SIZE]
-							ser.write(chunk)
-						try:
+			try:
+				for offset in range(0, len(data), _WRITE_CHUNK_SIZE):
+					with self._serialIoLock:
+						if self._getSerial() is not ser or self._stopEvent.is_set():
+							return False
+						if cancelable and generation != self._cancelGeneration:
+							return False
+						chunk = data[offset : offset + _WRITE_CHUNK_SIZE]
+						self._writeFull(ser, chunk)
+						if flush and offset + len(chunk) == len(data):
 							ser.flush()
-						except Exception:
-							pass
-					except Exception as e:
-						if SerialTimeoutException is not None and isinstance(e, SerialTimeoutException):
-							noteWriteTimeout()
-						log.debugWarning("Apollo serial write failed", exc_info=True)
-						self._disconnect()
-						return False
-				self._suspendPollingAfterWrite(len(data))
-				return True
-
-			for offset in range(0, len(data), _WRITE_CHUNK_SIZE):
-				chunk = data[offset : offset + _WRITE_CHUNK_SIZE]
-				with self._serialIoLock:
-					if cancelable and generation != self._cancelGeneration:
-						return False
-					try:
-						ser.write(chunk)
-					except Exception as e:
-						if SerialTimeoutException is not None and isinstance(e, SerialTimeoutException):
-							noteWriteTimeout()
-						log.debugWarning("Apollo serial write failed", exc_info=True)
-						self._disconnect()
-						return False
-				self._suspendPollingAfterWrite(len(chunk))
+					if data != self._indexQueryCommand:
+						self._suspendPollingAfterWrite(len(chunk))
+			except Exception as error:
+				if cancelable and generation != self._cancelGeneration:
+					# cancel_write can return a short count; the queued mute clears it.
+					return False
+				if isinstance(error, (TimeoutError, serial.SerialTimeoutException)):
+					self._serialWriteTimeoutCount = min(self._serialWriteTimeoutCount + 1, 5)
+					backoff = _CONNECT_BACKOFF_ON_WRITE_TIMEOUT_SECONDS * 2 ** (self._serialWriteTimeoutCount - 1)
+					self._connectBackoffUntil = time.monotonic() + min(30.0, backoff)
+				log.debugWarning("Apollo serial write failed", exc_info=True)
+				self._disconnect(ser)
+				return False
 			return True
+
 		while True:
 			item = self._writeQueue.get()
 			if item is None:
 				return
-			if item.cancelable and item.generation != self._cancelGeneration:
+			if item.cancelable and (item.generation != self._cancelGeneration or item.generation == self._failedGeneration):
 				continue
 
 			if item.isMute:
@@ -1604,14 +1091,11 @@ class SynthDriver(BaseSynthDriver):
 					except Exception:
 						pass
 					try:
-						ser.write(item.data)
-						try:
-							ser.flush()
-						except Exception:
-							pass
+						self._writeFull(ser, _MUTE + self._indexEnableCommand)
+						ser.flush()
 					except Exception:
 						log.debugWarning("Apollo serial mute failed", exc_info=True)
-						self._disconnect()
+						self._disconnect(ser)
 						continue
 				self._suspendPollingAfterWrite(len(item.data))
 				continue
@@ -1629,28 +1113,38 @@ class SynthDriver(BaseSynthDriver):
 								time.sleep(min(0.05, dueAt - now))
 								continue
 
+						# Do not let an offline settings item monopolize the queue.
+						revision = self._settingsRevision
+						if not self._ensureConnected():
+							if revision != self._settingsRevision:
+								continue
+							break
 						ser = self._getSerial()
 						if ser is None:
-							if not self._ensureConnected():
-								time.sleep(_OFFLINE_WRITE_RETRY_INTERVAL_SECONDS)
-								continue
-							ser = self._getSerial()
-							if ser is None:
-								time.sleep(_OFFLINE_WRITE_RETRY_INTERVAL_SECONDS)
-								continue
+							break
 
 						startRevision = self._settingsRevision
 
 						# Selecting a ROM may reset the synth; apply ROM selection before syncing settings.
 						if self._needsRomSwitch:
-							if not writeBytes(
+							rom = self._getEffectiveRom()
+							if rom and not writeBytes(
 								ser,
-								f"@={self._rom}, ".encode("ascii", "ignore") + _CR,
+								f"@={rom}, ".encode("ascii", "ignore") + _CR,
 								cancelable=False,
 								generation=item.generation,
 								flush=True,
 							):
-								continue
+								break
+							# Only a reply from this device confirms the language in use.
+							with self._romInfoLock:
+								self._activeRom = None
+								self._romReply.clear()
+							if not writeBytes(ser, b"@=? ", cancelable=False, generation=item.generation):
+								break
+							self._romReply.wait(_INDEX_REPLY_TIMEOUT_SECONDS)
+							if ser is not self._getSerial():
+								break
 							self._needsRomSwitch = False
 
 						formantDeltasSnapshot = list(self._formantDeltas)
@@ -1672,7 +1166,7 @@ class SynthDriver(BaseSynthDriver):
 								generation=item.generation,
 								flush=True,
 							):
-								continue
+								break
 						if formantCommands:
 							log.debug(f"Apollo: applying formant deltas: {''.join(formantCommands).strip()}")
 
@@ -1683,7 +1177,7 @@ class SynthDriver(BaseSynthDriver):
 							generation=item.generation,
 							flush=True,
 						):
-							continue
+							break
 
 						# Clear the soft reset flag only if no newer setting change requested another reset.
 						# Otherwise, the UI thread may set `_needsSoftReset = True` while a sync is in-flight,
@@ -1699,7 +1193,7 @@ class SynthDriver(BaseSynthDriver):
 							time.sleep(0.01)
 				finally:
 					# Allow a new sync item to be queued if needed.
-					self._settingsSyncQueued = self._needsSettingsSync
+					self._settingsSyncQueued = False
 				continue
 
 			if item.isFormantSync:
@@ -1711,13 +1205,7 @@ class SynthDriver(BaseSynthDriver):
 
 						ser = self._getSerial()
 						if ser is None:
-							if not self._ensureConnected():
-								time.sleep(_OFFLINE_WRITE_RETRY_INTERVAL_SECONDS)
-								continue
-							ser = self._getSerial()
-							if ser is None:
-								time.sleep(_OFFLINE_WRITE_RETRY_INTERVAL_SECONDS)
-								continue
+							break
 
 						startRevision = self._formantRevision
 						settingsRevisionSnapshot = self._settingsRevision
@@ -1734,7 +1222,7 @@ class SynthDriver(BaseSynthDriver):
 								generation=item.generation,
 								flush=True,
 							):
-								continue
+								break
 
 						if needsSoftReset:
 							commands = self._getFormantCommandsFromDeltas(desiredSnapshot)
@@ -1750,7 +1238,7 @@ class SynthDriver(BaseSynthDriver):
 								generation=item.generation,
 								flush=True,
 							):
-								continue
+								break
 
 							if self._softResetRequestedRevision <= settingsRevisionSnapshot:
 								self._needsSoftReset = False
@@ -1765,44 +1253,117 @@ class SynthDriver(BaseSynthDriver):
 				continue
 
 			ser = self._getSerial()
+			if item.indexes and time.monotonic() - item.createdAt > _OFFLINE_WRITE_MAX_AGE_SECONDS:
+				self._failSpeech(item.generation)
+				continue
 			if ser is None:
-				if item.cancelable and time.monotonic() - item.createdAt > _OFFLINE_WRITE_MAX_AGE_SECONDS:
-					if item.indexes and item.indexes[-1] == _INTERNAL_DONE_INDEX:
-						synthDoneSpeaking.notify(synth=self)
+				if not item.indexes:
 					continue
 				if not self._ensureConnected():
-					time.sleep(_OFFLINE_WRITE_RETRY_INTERVAL_SECONDS)
-					self._writeQueue.put(item)
-					continue
-				ser = self._getSerial()
-				if ser is None:
-					time.sleep(_OFFLINE_WRITE_RETRY_INTERVAL_SECONDS)
-					self._writeQueue.put(item)
-					continue
-
-			writingSpeech = bool(item.indexes) and item.cancelable and bool(item.data)
-			if writingSpeech:
+					self._stopEvent.wait(_OFFLINE_WRITE_RETRY_INTERVAL_SECONDS)
+				self._queueSettingsSync()
+				self._writeQueue.put(item)
+				continue
+			if item.indexes and self._needsSettingsSync:
+				self._queueSettingsSync()
+				self._writeQueue.put(item)
+				continue
+			if item.isPoll:
+				with self._indexLock:
+					if item.generation != self._cancelGeneration or not self._pendingIndexes:
+						continue
+					self._polledForSpeech = True
+			if item.indexes:
+				with self._indexLock:
+					self._polledForSpeech = False
 				with self._writeStateLock:
 					self._isWritingSpeech = True
 			try:
-				if not writeBytes(
-					ser,
-					item.data,
-					cancelable=item.cancelable,
-					generation=item.generation,
-					flush=not item.cancelable,
-				):
+				data = self._encodeSpeech(item.parts) if item.indexes else item.data
+				written = writeBytes(
+					ser, data, cancelable=item.cancelable, generation=item.generation, flush=not item.cancelable,
+				)
+				if not item.indexes:
 					continue
+				# The port may have gone away after the last write but before registering marks.
+				with self._serialIoLock:
+					if not written or ser is not self._getSerial():
+						# A timed-out or short write can have spoken a prefix. Never replay it.
+						self._failSpeech(item.generation)
+						continue
+					with self._indexLock:
+						if item.generation != self._cancelGeneration or self._failedGeneration == item.generation:
+							continue
+						self._serialWriteTimeoutCount = 0
+						self._pendingIndexes.extend(item.indexes)
+						self._isSpeaking = True
+						self._idleReports = 0
+						self._trailingMarks = 1
+						for part in reversed(item.parts[:-1]):
+							if part is not None:
+								break
+							self._trailingMarks += 1
+						now = time.monotonic()
+						self._speechStartGraceUntil = now + _SPEECH_START_GRACE_SECONDS if item.hasText else 0.0
+						# Allow long utterances, but do not wait forever for a frozen counter.
+						self._progressDeadline = max(now, self._progressDeadline) + _INDEX_STALL_MIN_SECONDS + len(data) / 3
+			except Exception:
+				log.debugWarning("Could not prepare Apollo speech", exc_info=True)
+				if item.indexes:
+					self._failSpeech(item.generation)
 			finally:
-				if writingSpeech:
+				if item.indexes:
 					with self._writeStateLock:
 						self._isWritingSpeech = False
 
-				if item.indexes:
-					with self._indexLock:
-						if not item.cancelable or item.generation == self._cancelGeneration:
-							self._pendingIndexes.extend(item.indexes)
-							self._isSpeaking = True
+	def _encodeSpeech(self, parts: tuple[_SpeechPart, ...]) -> bytes:
+		polish = self._shouldApplyPolishDigitFixes()
+		data = bytearray()
+		for part in parts:
+			if part is None:
+				data.extend(self._indexMarkCommand)
+			elif isinstance(part, bytes):
+				data.extend(part)
+			else:
+				text, expand = part
+				data.extend(encode_text(text, expand_numbers=expand and polish, apply_polish_digit_fixes=polish))
+		return bytes(data) + _CR
+
+	def _failSpeech(self, generation: int) -> None:
+		"""Drop an interrupted NVDA utterance without inventing a reached index.
+
+		Done alone cannot release SpeechManager's pending index. Run the public
+		cancellation on the NVDA event queue, never on a serial worker and never
+		after an explicit stop or a switch to another synthesizer.
+		"""
+		with self._indexLock:
+			if self._stopEvent.is_set() or generation != self._cancelGeneration or generation == self._failedGeneration:
+				return
+			self._failedGeneration = generation
+			self._clearIndexes()
+			self._pollReply.set()
+
+		def recover():
+			if self._stopEvent.is_set() or self._cancelGeneration != generation:
+				return
+			try:
+				import speech
+				from synthDriverHandler import getSynth
+
+				if getSynth() is self:
+					speech.cancelSpeech()
+			finally:
+				if self._cancelGeneration == generation:
+					self.cancel()
+
+		try:
+			import queueHandler
+
+			queueHandler.queueFunction(queueHandler.eventQueue, recover)
+		except (ImportError, AttributeError):
+			# Standalone tests / NVDA shutdown: clean up only this driver.
+			if self._cancelGeneration == generation:
+				self.cancel()
 
 	def _pollLoop(self) -> None:
 		while not self._stopEvent.is_set():
@@ -1810,29 +1371,57 @@ class SynthDriver(BaseSynthDriver):
 				suspendUntil = self._pollSuspendUntil
 			now = time.monotonic()
 			if now < suspendUntil:
-				time.sleep(min(_INDEX_POLL_INTERVAL_SECONDS, suspendUntil - now))
+				self._stopEvent.wait(min(0.05, suspendUntil - now))
 				continue
 
-			shouldPoll = False
+			ser = self._getSerial()
 			with self._indexLock:
-				shouldPoll = self._isSpeaking or bool(self._pendingIndexes)
-
-			if shouldPoll and self._getSerial() is not None:
-				self._queueWrite(self._indexQueryCommand)
-			time.sleep(_INDEX_POLL_INTERVAL_SECONDS)
+				generation = self._cancelGeneration
+				shouldPoll = bool(self._pendingIndexes)
+				stalled = shouldPoll and now > self._progressDeadline
+			if not shouldPoll and ser is not None and self._retryRomInfo and self._writeQueue.empty():
+				if now - self._romInfoLastRequest >= _ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS:
+					self._queueRomInfoRequestIfNeeded()
+			if not shouldPoll or ser is None or not self._writeQueue.empty():
+				self._stopEvent.wait(0.02)
+				continue
+			if not stalled:
+				with self._indexLock:
+					if generation != self._cancelGeneration or not self._pendingIndexes:
+						continue
+					self._pollReply.clear()
+					self._queueWrite(self._indexQueryCommand, isPoll=True)
+				replied = self._pollReply.wait(_INDEX_REPLY_TIMEOUT_SECONDS)
+				with self._indexLock:
+					if generation != self._cancelGeneration or not self._pendingIndexes:
+						continue
+					self._unansweredPolls = 0 if replied else self._unansweredPolls + 1
+					stalled = self._unansweredPolls >= _UNANSWERED_POLLS_LIMIT
+			if stalled:
+				log.warning("Apollo indexing stalled; reconnecting")
+				self._disconnect(ser)
+				self._startBackgroundConnect()
+				self._queueSettingsSync()
+			self._stopEvent.wait(_FLUENT_POLL_INTERVAL_SECONDS if self._fluentReading else _INDEX_POLL_INTERVAL_SECONDS)
 
 	def _readLoop(self) -> None:
+		previousSerial = None
+		nextByte = b""
 		while not self._stopEvent.is_set():
 			ser = self._getSerial()
+			if ser is not previousSerial:
+				nextByte = b""
+				previousSerial = ser
 			if ser is None:
 				time.sleep(0.1)
 				continue
 			try:
-				first = ser.read(1)
+				first = nextByte or ser.read(1)
+				nextByte = b""
 			except Exception:
 				log.debugWarning("Apollo serial read failed", exc_info=True)
-				self._disconnect()
-				time.sleep(0.5)
+				self._disconnect(ser)
+				self._stopEvent.wait(0.05)
 				continue
 
 			if not first or first == _NAK:
@@ -1840,42 +1429,82 @@ class SynthDriver(BaseSynthDriver):
 
 			if first == b"I":
 				try:
-					rest = ser.read(3)
-					if len(rest) != 3:
+					digits = ser.read(2)
+					if not is_index_counter(digits):
 						continue
-					with self._indexLock:
-						pendingCount = len(self._pendingIndexes)
-					unitsRemaining = decode_index_counter(rest[:2], pendingCount)
+					status = ser.read(1)
+					if status not in (b"T", b"t", b"M", b"m"):
+						nextByte = status
+						continue
+					self._handleIndexReply(ser, digits, status)
 				except Exception:
-					continue
-				self._lastIndexResponseTime = time.monotonic()
-				self._onUnitsRemaining(unitsRemaining)
+					log.debugWarning("Apollo index reply could not be handled", exc_info=True)
+					self._disconnect(ser)
 				continue
 
-			if first == b"L":
-				self._handleLanguageListResponse(ser)
-				continue
+			if first == b"=":
+				try:
+					digits = ser.read(2)
+				except Exception:
+					self._disconnect(ser)
+					continue
+				if is_index_counter(digits):
+					with self._serialLock:
+						if self._serial is ser:
+							with self._romInfoLock:
+								self._activeRom = str(decode_swapped_hex_byte(digits))
+								self._romReply.set()
+			elif first == b"L":
+				roms = self._parseLanguageList(ser, time.monotonic() + _ROM_INFO_REQUEST_TIMEOUT_SECONDS)
+				if roms:
+					with self._serialLock:
+						if self._serial is not ser:
+							continue
+						with self._romInfoLock:
+							self._romInfoBySlot = roms
+							self._retryRomInfo = False
+					self._touchSettingsRevision()
+					self._needsRomSwitch = True
+					self._requireSettingsSync()
+					self._queueSettingsSync()
 
 	def _clearIndexes(self) -> None:
 		with self._indexLock:
 			self._pendingIndexes.clear()
+			self._polledForSpeech = False
 			self._isSpeaking = False
+			self._unansweredPolls = 0
+			self._idleReports = 0
+			self._progressDeadline = 0.0
 
-	def _onUnitsRemaining(self, unitsRemaining: int) -> None:
-		reached: list[int] = []
-		shouldNotifyDone = False
-
+	def _handleIndexReply(self, ser, digits: bytes, status: bytes) -> None:
 		with self._indexLock:
-			while unitsRemaining < len(self._pendingIndexes):
+			if ser is not self._getSerial() or not self._polledForSpeech or not self._pendingIndexes:
+				return
+			# Consume just one complete reply per query, not unsolicited/duplicate data.
+			self._polledForSpeech = False
+			self._pollReply.set()
+			generation = self._cancelGeneration
+			if status.lower() == b"t":
+				self._speechStartGraceUntil = 0.0
+				self._idleReports = 0
+			else:
+				self._idleReports = self._idleReports + 1 if digits in (b"00", b"10", b"01") else 0
+			remaining = remaining_marks(
+				digits, status, len(self._pendingIndexes), trailing_marks=self._trailingMarks,
+				confirmed_idle=self._idleReports >= 2 and time.monotonic() >= self._speechStartGraceUntil,
+			)
+			reached = []
+			while remaining < len(self._pendingIndexes):
 				reached.append(self._pendingIndexes.popleft())
-			if self._isSpeaking and not self._pendingIndexes:
+			done = self._isSpeaking and not self._pendingIndexes
+			if done:
 				self._isSpeaking = False
-				shouldNotifyDone = True
-
+				self._progressDeadline = 0.0
 		for index in reached:
-			if index >= 0:
+			if index >= 0 and generation == self._cancelGeneration:
 				synthIndexReached.notify(synth=self, index=index)
-		if shouldNotifyDone:
+		if done and generation == self._cancelGeneration:
 			synthDoneSpeaking.notify(synth=self)
 
 	def _getAvailableVoices(self):
@@ -1903,7 +1532,7 @@ class SynthDriver(BaseSynthDriver):
 				f"Apollo settings port list obtained in {elapsed:.3f}s via {enumerationSource}; "
 				f"{len(portEntries)} port(s)"
 			)
-			for device, description in portEntries:
+			for device, description in sorted(portEntries, key=lambda entry: port_sort_key(entry[0])):
 				displayName = f"{device} - {description}" if description else device
 				ports[device] = StringParameterInfo(device, displayName)
 		else:
@@ -1914,7 +1543,6 @@ class SynthDriver(BaseSynthDriver):
 			cached = (self._lastDetectedPort or "").strip()
 			if cached:
 				ports[cached] = StringParameterInfo(cached, cached)
-			ports[_DEFAULT_PORT] = StringParameterInfo(_DEFAULT_PORT, _DEFAULT_PORT)
 
 		current = self.port
 		if current and current not in ports:
@@ -1928,7 +1556,8 @@ class SynthDriver(BaseSynthDriver):
 			display = f"{rate}"
 			if rate == _DEFAULT_BAUD_RATE:
 				# Translators: Shown after the baud rate that Apollo uses after power-up.
-				display = f"{rate} ({_('default')})"
+				label = _("default")
+				display = f"{rate} ({label})"
 			rates[key] = StringParameterInfo(key, display)
 		current = self.baudRate
 		if current and current not in rates:
@@ -1948,10 +1577,11 @@ class SynthDriver(BaseSynthDriver):
 		if value == self._port:
 			return
 		self._port = value
+		# A previous scan may still own the settings item, in which case it must retry.
+		self._touchSettingsRevision()
 		self._disconnect()
-		with self._romInfoLock:
-			self._romInfoBySlot.clear()
-			self._romInfoLastRequest = 0.0
+		self._connectBackoffUntil = 0.0
+		self._queueSettingsSync()
 
 	def _get_baudRate(self) -> str:
 		return str(int(self._baudRate or _DEFAULT_BAUD_RATE))
@@ -1966,22 +1596,6 @@ class SynthDriver(BaseSynthDriver):
 		if baudRate == self._baudRate:
 			return
 		self._baudRate = baudRate
-		self._disconnect()
-		self._startBackgroundConnect()
-		self._queueSettingsSync()
-
-	def _get_applyBaudRateNow(self) -> bool:
-		# Action setting (always off); checking it triggers an attempt.
-		return False
-
-	def _set_applyBaudRateNow(self, value: bool) -> None:
-		if not value:
-			return
-		target = self._baudRate if self._baudRate in _SUPPORTED_BAUD_RATES else _DEFAULT_BAUD_RATE
-		self._pendingApplyBaudRate = True
-		self._pendingApplyBaudRateTarget = target
-		log.info(f"Apollo: user requested @Y baud switch to {target}.")
-		# Reconnect so the @Y handshake can run before the read thread starts consuming bytes.
 		self._disconnect()
 		self._startBackgroundConnect()
 		self._queueSettingsSync()
@@ -2292,15 +1906,25 @@ class SynthDriver(BaseSynthDriver):
 
 		slots: list[str]
 		if infoBySlot:
-			slots = sorted(infoBySlot.keys(), key=lambda s: int(s) if s.isdigit() else 999)
+			# Empty sockets are reported as copies of another language; do not offer those.
+			slots = []
+			known = set()
+			for slot in sorted(infoBySlot, key=int):
+				info = infoBySlot[slot]
+				identity = (info.languageCode, info.extension, info.engineVersion, info.languageVersion)
+				if identity not in known:
+					known.add(identity)
+					slots.append(slot)
 		else:
 			slots = ["1", "2", "3", "4"]
 
 		current = self.rom
-		if current and current not in slots:
+		if current != _AUTO_SETTING and current not in slots:
 			slots.append(current)
 
 		roms: "OrderedDict[str, StringParameterInfo]" = OrderedDict()
+		# Translators: Choice in the ROM slot list: use the ROM which matches the language of NVDA.
+		roms[_AUTO_SETTING] = StringParameterInfo(_AUTO_SETTING, _("Automatic (language of NVDA)"))
 		for slot in slots:
 			info = infoBySlot.get(slot)
 			if info and info.languageCode:
@@ -2318,17 +1942,36 @@ class SynthDriver(BaseSynthDriver):
 
 	def _set_rom(self, value: str) -> None:
 		value = (value or "").strip()
-		if value not in ("1", "2", "3", "4"):
-			value = "1"
+		if value not in _ROM_SLOTS:
+			value = _AUTO_SETTING
 		if value == self._rom:
 			return
 		self._rom = value
 		self._needsRomSwitch = True
 		self._touchSettingsRevision()
 		self._requireSettingsSync()
-		self._queueSettingsSync()
-		# Selecting a ROM might reset the synth; reconnect on next utterance.
 		self._disconnect()
+		self._queueSettingsSync()
+
+	def _getEffectiveRom(self) -> Optional[str]:
+		"""Slot to select, or None to leave the device as it is."""
+		with self._romInfoLock:
+			known = set(self._romInfoBySlot)
+		if self._rom in _ROM_SLOTS:
+			return self._rom if not known or self._rom in known else None
+		return self._getRomForNvdaLanguage(self._getNvdaLanguage())
+
+	def _getNvdaLanguage(self) -> str:
+		try:
+			return languageHandler.getLanguage() or ""
+		except Exception:
+			return ""
+
+	def _get_fluentReading(self) -> bool:
+		return self._fluentReading
+
+	def _set_fluentReading(self, value: bool) -> None:
+		self._fluentReading = bool(value)
 
 	def _get_availableSentencepauses(self):
 		pauses: "OrderedDict[str, StringParameterInfo]" = OrderedDict()
@@ -2693,16 +2336,20 @@ class SynthDriver(BaseSynthDriver):
 			lastRequest = self._romInfoLastRequest
 		if hasInfo and not force:
 			return
+		with self._indexLock:
+			if self._isSpeaking or self._pendingIndexes:
+				# The request pauses index polling, which would interrupt continuous reading.
+				return
 		now = time.monotonic()
 		if not force and now - lastRequest < _ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS:
 			return
 		with self._romInfoLock:
 			self._romInfoLastRequest = now
-		self._suspendPolling(_ROM_INFO_REQUEST_TIMEOUT_SECONDS)
-		self._queueWrite(b"@L")
+			self._retryRomInfo = False
+		self._suspendPolling(_ROM_INFO_CONNECT_TIMEOUT_SECONDS)
+		self._queueWrite(b"@L\r")
 
-	def _handleLanguageListResponse(self, ser) -> None:
-		deadline = time.monotonic() + _ROM_INFO_REQUEST_TIMEOUT_SECONDS
+	def _parseLanguageList(self, ser, deadline: float) -> Optional[dict[str, _RomSlotInfo]]:
 
 		def readByte() -> bytes:
 			while time.monotonic() < deadline and not self._stopEvent.is_set():
@@ -2737,7 +2384,7 @@ class SynthDriver(BaseSynthDriver):
 		try:
 			recordCount = readSwappedHexByte()
 			recordSize = readSwappedHexByte()
-			if recordCount <= 0 or recordSize <= 0:
+			if not 1 <= recordCount <= len(_ROM_SLOTS) or recordSize < 5:
 				return
 
 			total = recordCount * recordSize
@@ -2758,7 +2405,7 @@ class SynthDriver(BaseSynthDriver):
 			return
 
 		parsed: dict[str, _RomSlotInfo] = {}
-		for index in range(min(recordCount, 4)):
+		for index in range(min(recordCount, len(_ROM_SLOTS))):
 			slot = str(index + 1)
 			start = index * recordSize
 			end = start + recordSize
@@ -2788,8 +2435,7 @@ class SynthDriver(BaseSynthDriver):
 				nvdaLanguage=nvdaLanguage,
 			)
 
-		with self._romInfoLock:
-			self._romInfoBySlot = parsed
+		return parsed
 
 	def _getRomForNvdaLanguage(self, requestedLang: str) -> Optional[str]:
 		requested = _normalizeNvdaLang(requestedLang)
@@ -2801,24 +2447,21 @@ class SynthDriver(BaseSynthDriver):
 			return None
 
 		requestedBase = requested.split("_")[0]
+		fallback = None
 		for slot, info in infoBySlot.items():
 			candidate = _normalizeNvdaLang(info.nvdaLanguage or "")
 			if not candidate:
 				continue
-			if requested == candidate or requestedBase == candidate.split("_")[0]:
+			if requested == candidate:
 				return slot
-		return None
+			if not fallback and requestedBase == candidate.split("_")[0]:
+				fallback = slot
+		return fallback
 
 	def _shouldApplyPolishDigitFixes(self) -> bool:
 		with self._romInfoLock:
-			info = self._romInfoBySlot.get(str(self._rom))
-			hasInfo = bool(self._romInfoBySlot)
-		if info is None:
-			if not hasInfo:
-				self._queueRomInfoRequestIfNeeded()
-			return False
-		lang = _normalizeNvdaLang(info.nvdaLanguage or "")
-		return lang.split("_")[0] == "pl" if lang else False
+			info = self._romInfoBySlot.get(self._activeRom) if self._activeRom else None
+		return bool(info and info.languageCode == "00048")
 
 	def speak(self, speechSequence):
 		# Some applications call NVDA's speech API repeatedly without cancelling the previous utterance.
@@ -2842,7 +2485,9 @@ class SynthDriver(BaseSynthDriver):
 						shouldAutoCancel = True
 						break
 
-			if shouldAutoCancel:
+			# NVDA adds a terminal index and explicitly cancels when interrupting speech.
+			# Its next utterance can arrive while only Apollo's private end marker remains.
+			if shouldAutoCancel and not isinstance(speechSequence[-1], IndexCommand):
 				with self._writeStateLock:
 					inFlightSpeech = self._isWritingSpeech
 				with self._indexLock:
@@ -2856,14 +2501,14 @@ class SynthDriver(BaseSynthDriver):
 			self._startBackgroundConnect()
 
 		indexes: list[int] = []
-		outputParts: list[bytes] = []
+		outputParts: list[_SpeechPart] = []
 		textBufferParts: list[str] = []
 		charModeActive = False
 		needSpaceBeforeNextText = False
 		synthSpellMode = self._spellMode
 		pendingPitchBytes: Optional[bytes] = None
 		utteranceHasContent = False
-		applyPolishDigitFixes = self._shouldApplyPolishDigitFixes()
+
 
 		def flushText() -> None:
 			nonlocal pendingPitchBytes
@@ -2877,13 +2522,7 @@ class SynthDriver(BaseSynthDriver):
 				if pendingPitchBytes is not None:
 					outputParts.append(pendingPitchBytes)
 					pendingPitchBytes = None
-				outputParts.append(
-					encode_text(
-						text,
-						expand_numbers=self._expandNumbers and not (synthSpellMode or charModeActive),
-						apply_polish_digit_fixes=applyPolishDigitFixes,
-					),
-				)
+				outputParts.append((text, self._expandNumbers and not (synthSpellMode or charModeActive)))
 
 		if self._needsSettingsSync:
 			self._queueSettingsSync()
@@ -2903,7 +2542,8 @@ class SynthDriver(BaseSynthDriver):
 			and not _nvdaStartupAnnounced
 			and (time.monotonic() - self._driverInitTime) < _NVDA_STARTUP_ANNOUNCE_WINDOW_SECONDS
 		):
-			textBufferParts.append("Ładowanie NVDA ")
+			# Translators: Spoken by Apollo when NVDA starts.
+			textBufferParts.append(sanitize_text(_("Loading NVDA")) + " ")
 			_nvdaStartupAnnounced = True
 
 		for item in speechSequence:
@@ -2923,7 +2563,7 @@ class SynthDriver(BaseSynthDriver):
 					needSpaceBeforeNextText = True
 			elif isinstance(item, IndexCommand):
 				flushText()
-				outputParts.append(self._indexMarkCommand)
+				outputParts.append(None)
 				indexes.append(item.index)
 			elif isinstance(item, CharacterModeCommand):
 				flushText()
@@ -2976,24 +2616,22 @@ class SynthDriver(BaseSynthDriver):
 			needSpaceBeforeNextText = False
 		flushText()
 		# Always append a final index mark so we can reliably detect end of speech.
-		outputParts.append(self._indexMarkCommand)
+		outputParts.append(None)
 		indexes.append(_INTERNAL_DONE_INDEX)
-		data = b"".join(outputParts) + _CR
-		self._queueWrite(data, indexes=tuple(indexes))
+		self._queueWrite(b"", indexes=tuple(indexes), hasText=utteranceHasContent, parts=tuple(outputParts))
 
 	def cancel(self):
-		wasSpeaking = False
-		hadPendingQueue = False
-		inFlightSpeech = False
 		with self._indexLock:
-			wasSpeaking = self._isSpeaking or bool(self._pendingIndexes)
-			hadPendingQueue = not self._writeQueue.empty()
+			wasSpeaking = self._isSpeaking or self._failedGeneration == self._cancelGeneration
+			if self._polledForSpeech:
+				# Let the old reply drain without delaying mute or the next text write.
+				self._suspendPolling(_INDEX_REPLY_TIMEOUT_SECONDS)
+			self._cancelGeneration += 1
+			self._failedGeneration = None
+			self._clearIndexes()
+			self._pollReply.set()
 		with self._writeStateLock:
 			inFlightSpeech = self._isWritingSpeech
-
-		# Abort any in-flight write item and discard queued speech immediately.
-		self._cancelGeneration += 1
-		self._clearIndexes()
 		ser = self._getSerial()
 		preserved: list[Optional[_WriteItem]] = []
 		try:
@@ -3027,7 +2665,7 @@ class SynthDriver(BaseSynthDriver):
 				except Exception:
 					pass
 
-		if wasSpeaking:
+		if wasSpeaking or inFlightSpeech:
 			synthDoneSpeaking.notify(synth=self)
 
 	def pause(self, switch):

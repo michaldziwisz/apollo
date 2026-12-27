@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-from apollo2.indexing import decode_index_counter, decode_swapped_hex_byte
+from apollo2.indexing import decode_index_counter, decode_swapped_hex_byte, remaining_marks
 
 
 class IndexingTests(unittest.TestCase):
@@ -38,7 +38,20 @@ class IndexingTests(unittest.TestCase):
 		with self.assertRaises(ValueError):
 			decode_index_counter(b"F", pending_count=0)
 
+	def test_talking_never_releases_the_two_final_marks(self):
+		for digits in (b"00", b"10", b"01"):
+			self.assertEqual(remaining_marks(digits, b"T", 3, confirmed_idle=True, trailing_marks=2), 2)
+
+	def test_mute_is_not_empty_and_partial_frames_do_not_advance(self):
+		for digits, status, expected in ((b"20", b"M", 2), (b"00", b"", 3), (b"xy", b"M", 3)):
+			self.assertEqual(remaining_marks(digits, status, 3, confirmed_idle=True, trailing_marks=2), expected)
+
+	def test_confirm_idle_before_releasing_a_lingering_mark(self):
+		for digits in (b"00", b"10", b"01"):
+			with self.subTest(digits=digits):
+				self.assertEqual(remaining_marks(digits, b"M", 2, confirmed_idle=False, trailing_marks=2), 2)
+				self.assertEqual(remaining_marks(digits, b"M", 2, confirmed_idle=True, trailing_marks=2), 0)
+
 
 if __name__ == "__main__":
 	unittest.main()
-

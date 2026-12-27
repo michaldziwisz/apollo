@@ -1,0 +1,259 @@
+# Polish translation for Apollo 2. Original catalog: Kamil Żak (0.1.106.8).
+# Updated for the integrated test build.
+msgid ""
+msgstr ""
+"Project-Id-Version: apollo2 0.1.107-test1\n"
+"PO-Revision-Date: 2026-12-27 17:36+0100\n"
+"Last-Translator: Apollo 2 contributors\n"
+"Language-Team: Polish\n"
+"Language: pl\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);\n"
+
+msgid "Apollo 2"
+msgstr "Apollo 2"
+
+msgid "Apollo not found."
+msgstr "Nie znaleziono Apollo."
+
+msgid "Looking for Apollo, please wait."
+msgstr "Szukam Apollo, proszę czekać."
+
+msgid "Auto (detect)"
+msgstr "Automatycznie (wykryj)"
+
+msgid "No serial port found. Check that the USB adapter is plugged in and its driver is installed."
+msgstr "Nie ma żadnego portu szeregowego. Sprawdź, czy przejściówka USB jest podłączona i czy ma zainstalowany sterownik."
+
+msgid "Disable braille auto-detection (set display to No braille)"
+msgstr "Wyłącz automatyczne wykrywanie monitora brajlowskiego (ustaw Bez brajla)"
+
+msgid "Configure Apollo 2 serial connection"
+msgstr "Ustawia połączenie szeregowe z Apollo 2"
+
+msgid "Test Apollo 2 connection and switch synthesizer"
+msgstr "Sprawdza połączenie z Apollo 2 i przełącza na ten syntezator"
+
+msgid "Apollo is already in use on {port}."
+msgstr "Apollo już działa na porcie {port}."
+
+msgid "Apollo found on {port}."
+msgstr "Znaleziono Apollo na porcie {port}."
+
+msgid "No answer on {ports}. Check that Apollo is switched on and the cable is connected."
+msgstr "Brak odpowiedzi na: {ports}. Sprawdź, czy Apollo jest włączony i czy kabel jest podłączony."
+
+msgid "Used by another program: {ports}. Close it, or turn off automatic braille display detection."
+msgstr "Zajęte przez inny program: {ports}. Zamknij go albo wyłącz automatyczne wykrywanie monitora brajlowskiego."
+
+msgid "Windows could not open: {ports}."
+msgstr "Windows nie może otworzyć: {ports}."
+
+msgid "Apollo 2: Serial connection"
+msgstr "Apollo 2: połączenie szeregowe"
+
+msgid "Apollo 2: Serial connection…"
+msgstr "Apollo 2: połączenie szeregowe…"
+
+msgid "Test connection"
+msgstr "Sprawdź połączenie"
+
+msgid "Apollo 2 active."
+msgstr "Apollo 2 włączony."
+
+msgid "Failed to switch synthesizer to Apollo 2."
+msgstr "Nie udało się przełączyć na Apollo 2."
+
+msgid "Serial port:"
+msgstr "Port szeregowy:"
+
+msgid "Baud rate:"
+msgstr "Szybkość transmisji:"
+
+msgid "Braille auto-detection disabled (No braille)."
+msgstr "Wyłączono wykrywanie monitora brajlowskiego (Bez brajla)."
+
+msgid "Failed to change braille settings."
+msgstr "Nie udało się zmienić ustawień brajla."
+
+msgid "Apollo 2 settings saved."
+msgstr "Zapisano ustawienia Apollo 2."
+
+msgid "Failed to save Apollo 2 settings."
+msgstr "Nie udało się zapisać ustawień Apollo 2."
+
+msgid "Advanced: Formant tuning &range"
+msgstr "Zaawansowane: zak&res strojenia formantów"
+
+msgid "Advanced: Fn (nasal formant frequency) delta"
+msgstr "Zaawansowane: Fn (częstotliwość formantu nosowego), zmiana"
+
+msgid "Advanced: F1 (first formant frequency) delta"
+msgstr "Zaawansowane: F1 (częstotliwość pierwszego formantu), zmiana"
+
+msgid "Advanced: F2 (second formant frequency) delta"
+msgstr "Zaawansowane: F2 (częstotliwość drugiego formantu), zmiana"
+
+msgid "Advanced: F3 (third formant frequency) delta"
+msgstr "Zaawansowane: F3 (częstotliwość trzeciego formantu), zmiana"
+
+msgid "Advanced: ALF (low frequency amplitude) delta"
+msgstr "Zaawansowane: ALF (siła niskich tonów), zmiana"
+
+msgid "Advanced: A1 (first formant amplitude) delta"
+msgstr "Zaawansowane: A1 (siła pierwszego formantu), zmiana"
+
+msgid "Advanced: A2 (second formant amplitude) delta"
+msgstr "Zaawansowane: A2 (siła drugiego formantu), zmiana"
+
+msgid "Advanced: A3 (third formant amplitude) delta"
+msgstr "Zaawansowane: A3 (siła trzeciego formantu), zmiana"
+
+msgid "Advanced: A4 (fourth formant amplitude) delta"
+msgstr "Zaawansowane: A4 (siła czwartego formantu), zmiana"
+
+msgid "Advanced: IV (degree of voicing) delta"
+msgstr "Zaawansowane: IV (stopień dźwięczności), zmiana"
+
+msgid "Advanced: Reset formant tuning to defaults"
+msgstr "Zaawansowane: przywróć domyślne strojenie formantów"
+
+msgid "&Punctuation"
+msgstr "&Interpunkcja w syntezatorze"
+
+msgid "&Spell mode"
+msgstr "Tryb &literowania"
+
+msgid "&Hypermode (content words only, depends on ROM)"
+msgstr "&Hypermode (tylko najważniejsze słowa, zależnie od kości językowej)"
+
+msgid "P&honetic mode"
+msgstr "Tryb &fonetyczny"
+
+msgid "Advanced: Ignore pause before character descriptions"
+msgstr "Zaawansowane: pomijaj pauzę przed opisami znaków"
+
+msgid "Expand &numbers to words"
+msgstr "Zamieniaj liczby na &słowa"
+
+msgid "&Mark-space ratio"
+msgstr "Współczynnik &wypełnienia"
+
+msgid "Speaker &table"
+msgstr "&Tablica głosu"
+
+msgid "Voice source/&filter"
+msgstr "Źródło i filtr &głosu"
+
+msgid "&ROM slot"
+msgstr "&Kość językowa (ROM)"
+
+msgid "F&luent continuous reading (experimental)"
+msgstr "Płynne &czytanie ciągłe (eksperymentalne)"
+
+msgid "&Sentence pause"
+msgstr "Pauza po &zdaniu"
+
+msgid "&Word pause"
+msgstr "Pauza &między wyrazami"
+
+msgid "&Voicing"
+msgstr "&Dźwięczność"
+
+msgid "Serial &port"
+msgstr "&Port szeregowy"
+
+msgid "Serial &baud rate"
+msgstr "Szy&bkość transmisji"
+
+msgid "Announce NVDA &startup message"
+msgstr "Zapowiadaj &uruchomienie NVDA"
+
+msgid "Voice 1 (male default)"
+msgstr "Głos 1 (męski, domyślny)"
+
+msgid "Voice 2 (male spike)"
+msgstr "Głos 2 (męski, ostry)"
+
+msgid "Voice 3 (male reduced high-frequency filter)"
+msgstr "Głos 3 (męski, mniej wysokich tonów)"
+
+msgid "Voice 4 (female default)"
+msgstr "Głos 4 (żeński, domyślny)"
+
+msgid "Voice 5 (female spike)"
+msgstr "Głos 5 (żeński, ostry)"
+
+msgid "Voice 6 (female reduced high-frequency filter)"
+msgstr "Głos 6 (żeński, mniej wysokich tonów)"
+
+msgid "Auto (match Voice)"
+msgstr "Automatycznie (według głosu)"
+
+msgid "Male"
+msgstr "Męski"
+
+msgid "Non-male"
+msgstr "Inny niż męski"
+
+msgid "Preserve ROM defaults (do not override)"
+msgstr "Zostaw ustawienia kości językowej"
+
+msgid "Male (default)"
+msgstr "Męski (domyślny)"
+
+msgid "Female (default)"
+msgstr "Żeński (domyślny)"
+
+msgid "Male (spike)"
+msgstr "Męski (ostry)"
+
+msgid "Female (spike)"
+msgstr "Żeński (ostry)"
+
+msgid "Male (cut-down default)"
+msgstr "Męski (domyślny, uproszczony)"
+
+msgid "Female (cut-down default)"
+msgstr "Żeński (domyślny, uproszczony)"
+
+msgid "Male (reduced high-frequency filter)"
+msgstr "Męski (mniej wysokich tonów)"
+
+msgid "Female (reduced high-frequency filter)"
+msgstr "Żeński (mniej wysokich tonów)"
+
+msgid "±50 (recommended, faster UI)"
+msgstr "±50 (zalecane, szybsze okno)"
+
+msgid "±255 (full range, slower UI)"
+msgstr "±255 (pełny zakres, wolniejsze okno)"
+
+msgid "Automatic (language of NVDA)"
+msgstr "Automatycznie (język NVDA)"
+
+msgid "0 (default)"
+msgstr "0 (domyślnie)"
+
+msgid "default"
+msgstr "domyślnie"
+
+msgid "{slot}: {language}"
+msgstr "{slot}: {language}"
+
+msgid "ROM {slot}"
+msgstr "ROM {slot}"
+
+msgid "Loading NVDA"
+msgstr "Ładowanie NVDA"
+
+msgid "Dolphin Apollo 2 synthesizer driver (modern)"
+msgstr "Sterownik syntezatora Dolphin Apollo 2 (wersja współczesna)"
+
+msgid "Adds support for Dolphin Apollo 2 / PC 2 Card / Juno serial speech synthesizers."
+msgstr "Obsługuje syntezatory mowy Dolphin Apollo 2, PC 2 Card i Juno podłączone do portu szeregowego."
+
+msgid "Test build: USB serial adapters, verified detection, accurate speech indexes and Polish language support."
+msgstr "Wersja testowa: obsługa przejściówek USB, rozpoznawanie Apollo, synchronizacja mowy z indeksami i obsługa języka polskiego."

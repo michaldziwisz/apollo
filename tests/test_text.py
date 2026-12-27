@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from apollo2.text import encode_text, sanitize_text
 
@@ -15,8 +16,66 @@ class TextTests(unittest.TestCase):
 		self.assertEqual(sanitize_text("a\u00A0b"), "a b")
 		self.assertEqual(sanitize_text("a\x00b\x7f"), "a b ")
 
+	def test_commands_are_removed_with_or_without_initial_sanitizing(self) -> None:
+		source = "A＠I+ B﹫I+ C@I+ D＠+# E﹫J"
+		for expand in (False, True):
+			for value in (source, sanitize_text(source)):
+				with self.subTest(expand=expand, value=value):
+					self.assertEqual(encode_text(value, expand_numbers=expand), b"A I+ B I+ C I+ D +# E J")
+
+	def test_controls_are_spaces_not_commands_or_word_joins(self) -> None:
+		for code in (*range(0x20), *range(0x7F, 0xA0)):
+			with self.subTest(code=code):
+				source = f"A{chr(code)}B"
+				self.assertEqual(sanitize_text(source), "A B")
+				self.assertEqual(encode_text(source), b"A B")
+
+	def test_final_filter_covers_bytes_introduced_by_translation(self) -> None:
+		table = bytes.maketrans(b"abcd", b"@\x18\r\x7f")
+		with patch("apollo2.text.POLISH_TO_APOLLO_TRANSLATION", table):
+			self.assertEqual(encode_text("XabcdY"), b"X    Y")
+
+	def test_alternate_command_character_after_normalization_and_expansion(self) -> None:
+		self.assertEqual(encode_text("#I+ ＃J ＠I?", command_char="#"), b" I+  J  I?")
+		self.assertEqual(encode_text("1", command_char="j"), b" eden")
+		for invalid in ("", " ", "##", "＠"):
+			with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+				encode_text("abc", command_char=invalid)
+
+	def test_polish_alphabet_and_decomposed_letters(self) -> None:
+		self.assertEqual(
+			encode_text("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ"),
+			bytes.fromhex("86 8d 91 92 a4 a2 9e a6 a7 8f 95 90 9c a5 a3 98 a0 a1"),
+		)
+		self.assertEqual(encode_text("o\u0301sma, A\u0328"), b"\xa2sma, \x8f")
+
+	def test_typography_and_transliteration(self) -> None:
+		self.assertEqual(encode_text("„Tak” – rzekł…"), b'"Tak" - rzek\x92...')
+		self.assertEqual(encode_text("it’s café, Müller, Straße"), b"it's cafe, Muller, Strasse")
+		self.assertEqual(encode_text("3×4, 10€", expand_numbers=False), b"3x4, 10 EUR")
+
+	def test_fractions_keep_their_value(self) -> None:
+		for source, expected in (
+			("½ kg", b"1/2 kg"),
+			("5½", b"5 1/2"),
+			("¾", b"3/4"),
+			("12⅝", b"12 5/8"),
+			("1⁄2", b"1/2"),
+			("15⁄16", b"15/16"),
+			("5 1⁄2", b"5 1/2"),
+			("¼½", b"1/4 1/2"),
+			("¹⁄₂", b"1/2"),
+			("5¹⁄₂", b"5 1/2"),
+			("⅟8", b"1/8"),
+		):
+			for expand in (False, True):
+				with self.subTest(source=source, expand=expand):
+					self.assertEqual(encode_text(source, expand_numbers=expand), expected)
+		self.assertEqual(encode_text("2 szt. i ½ kg"), b"dwa szt. i 1/2 kg")
+
 	def test_encode_text_expands_numbers(self) -> None:
 		self.assertEqual(encode_text("1"), b"jeden")
+		self.assertEqual(encode_text("1/2/3"), b"jeden/dwa/trzy")
 		expanded = encode_text("Za 2 dni")
 		self.assertFalse(any(0x30 <= b <= 0x39 for b in expanded))
 

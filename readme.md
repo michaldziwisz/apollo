@@ -4,7 +4,7 @@ NVDA synthesizer driver for Dolphin Apollo 2 / PC 2 Card / Juno (serial).
 
 ## Status
 
-Work in progress: modernizing the add-on and implementing missing command support.
+Version 0.1.107-test1 is a test build, not a stable release. It integrates Kamil Żak’s 0.1.106.8 work on serial adapters, connection testing, ROM detection, continuous reading, Polish translation and the device simulator. The integration changes detection, speech timing, recovery and text conversion. Test it with a backup speech synthesizer available.
 
 ## Build (from source)
 
@@ -13,11 +13,13 @@ This repository uses the standard NVDA add-on SCons template.
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -U pip wheel
-.venv/bin/pip install scons markdown
+.venv/bin/pip install scons markdown polib
 .venv/bin/scons
 ```
 
-The build produces `apollo2-<version>.nvda-addon` in the repository root.
+Install GNU gettext for the Polish catalog and `scons pot`. The build produces `apollo2-<version>.nvda-addon` in the repository root.
+
+To run the tests without NVDA or a device, use `PYTHONPATH=addon/synthDrivers python -m unittest discover -s tests`. The simulator only uses virtual serial ports. `python tests/test_symulator.py` also prints timing measurements.
 
 ## Settings mapping
 
@@ -38,14 +40,16 @@ The build produces `apollo2-<version>.nvda-addon` in the repository root.
 - `Sentence pause` -> `@Dh`
 - `Voicing` -> `@Bd`
 
-Indexing uses Apollo `@I?` and `@I+` commands (required for continuous reading / “Say All”).
+Indexing uses Apollo `@I?` and `@I+`. The driver tries the digit `@1?` only after the letter form fails and uses `@1+` if that query succeeds. A voice reply alone does not identify a synthesizer. A complete four-byte indexing reply is required.
+
+Fluent continuous reading is experimental and off by default. It checks progress more often but never sends a completion event just to fetch the next paragraph. An interrupted or partly written utterance is cancelled, not replayed. Give a new speech command after reconnecting.
 
 `BreakCommand` maps to `@Tx` (~100 ms pause).
 
 Serial settings:
 
-- `Serial port` / `Serial baud rate` set the host COM port parameters.
-- `Apply baud rate to synthesizer now (@Y)` attempts a one-shot `@Y` switch on the device (may fail on some firmware/USB adapters).
+- Select Auto to follow a USB adapter if its COM number changes. A manually selected port is the only one tested, even if it is missing. The driver remembers a working port and RTS mode separately from that choice.
+- The line speed is 9600 baud. The driver tries native and software RTS switching (including Prolific adapters), and a fixed-high mode. If other devices are connected, choose the correct port manually before testing.
 
 To avoid getting stuck with no speech when the port is misconfigured, the add-on fails fast when Apollo isn't detected during
 synth switch/startup. You can configure the serial connection without switching synthesizers via the global command:
@@ -56,8 +60,9 @@ synth switch/startup. You can configure the serial connection without switching 
 
 ## ROM/language detection
 
-The driver queries the synthesizer using `@L` and uses the returned slot info to label ROM slots in NVDA settings.
-Automatic ROM switching via `LangChangeCommand` is currently disabled (to avoid regressions).
+The driver requests the language list (`@L` with carriage return) each time it connects. Automatic selection prefers the regional language of NVDA, then the base language. It leaves the device unchanged if there is no match. A manual selection is not migrated to Auto. Polish number expansion and digit fixes require both the language list and an active slot confirmed by `@=?`. The driver does not follow inline `LangChangeCommand` changes.
+
+Vulgar fractions such as ½ and 5½ are passed as `1/2` and `5 1/2`. Their pronunciation and Hypermode behavior depend on the language ROM.
 
 ## Coexistence with older add-ons
 

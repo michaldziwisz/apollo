@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import time
+import threading
 from typing import Optional
 
 import addonHandler
+from logHandler import log
 
 addonHandler.initTranslation()
 
@@ -37,219 +38,157 @@ _AUTO_PORT = "auto"
 # to avoid probing/operating at other rates which can cause false negatives and unstable behavior.
 _SUPPORTED_BAUD_RATES = (9600,)
 _NO_BRAILLE = "noBraille"
-_INDEX_QUERY_COMMANDS = (b"@I?", b"@1?")
-_INDEX_RESPONSE_PREFIX = b"I"
-# Lightweight setting query used by the synth driver's auto-detection ("@V?" -> "Vhh").
-# Keeping both probes here means this connection test agrees with the driver on every device:
-# ROMs that answer "@V?" are recognised as fast as the driver does, and ROMs that only answer
-# the indexing query are still recognised.
-_SETTING_QUERY_COMMAND = b"@V?"
-_SETTING_RESPONSE_PREFIX = b"V"
-_MUTE = b"\x18"
-_NAK = b"\x15"
 
 
-def _getComPorts() -> list[tuple[str, str]]:
-	ports: list[tuple[str, str]] = [(_AUTO_PORT, _("Auto (detect)"))]
-	if config is None:
-		return ports
+def _getComPorts() -> list[tuple[str, str]] | None:
+	"""Use the driver's bounded enumeration, including the registry fallback."""
 	try:
-		try:
-			from serial.tools import list_ports  # type: ignore[import-not-found]
-		except ImportError:
-			list_ports = None  # type: ignore[assignment]
-		if list_ports is None:
-			return ports
-		for p in list_ports.comports():
-			device = getattr(p, "device", None)
-			if not device:
-				continue
-			description = getattr(p, "description", "") or ""
-			label = f"{device} - {description}" if description else device
-			ports.append((device, label))
+		from synthDrivers.apollo2.driver import _enumerateSerialPortsBounded
+
+		entries, source = _enumerateSerialPortsBounded()
 	except Exception:
-		pass
+		log.debugWarning("Could not enumerate Apollo ports", exc_info=True)
+		return None
+	if entries is None:
+		log.info("Apollo: serial-port enumeration unavailable: %s", source)
+		return None
+	ports = [(_AUTO_PORT, _("Auto (detect)"))]
+	for device, description in sorted(entries, key=lambda entry: (len(entry[0]), entry[0])):
+		ports.append((device, f"{device} - {description}" if description else device))
 	return ports
 
 
-def _importSerial():
+def _connectedPort() -> Optional[str]:
+	"""Port used by the Apollo driver at this moment, if it is the active synthesizer."""
 	try:
-		import serial  # type: ignore[import-not-found]
-
-		return serial
-	except Exception:
-		pass
-	try:
-		from synthDrivers.apollo2 import cserial as serial  # type: ignore[import-not-found]
-
-		return serial
+		synth = synthDriverHandler.getSynth()
+		if synth is None or synth.name != _SYNTH_NAME:
+			return None
+		ser = synth._getSerial()
+		return ser.port if ser is not None else None
 	except Exception:
 		return None
 
 
-def _configureSerialForApollo(ser) -> None:
-	"""Best-effort serial configuration matching the synth driver's expectations."""
-	# Apollo uses RTS as a direction/handshake line for 2-way comms. Use pyserial RS485 mode
-	# (RTS high for TX, low for RX) so the device can reply to @c? queries.
-	try:
-		try:
-			from serial import rs485  # type: ignore[import-not-found]
-		except Exception:
-			from synthDrivers.apollo2.cserial import rs485  # type: ignore[import-not-found,no-redef]
-		try:
-			ser.rs485_mode = rs485.RS485Settings()
-		except Exception:
-			pass
-	except Exception:
-		pass
-
-	try:
-		ser.dsrdtr = False
-	except Exception:
-		pass
-	try:
-		ser.dtr = True
-	except Exception:
-		pass
-	try:
-		ser.reset_input_buffer()
-		ser.reset_output_buffer()
-	except Exception:
-		pass
+def _profileKey():
+	conf = getattr(config, "conf", None)
+	return id(conf), tuple(id(profile) for profile in getattr(conf, "profiles", ()))
 
 
-def _probeApolloSettingResponse(ser, *, timeout: float = 0.35) -> bool:
-	"""Best-effort probe matching the driver's setting-query response shape ("@V?" -> "Vhh").
-
-	This is the same harmless query the synth driver uses to identify the device during
-	auto-detection, so the connection test cannot disagree with the driver about what is
-	an Apollo. Unlike the indexing probe it does not enable or select an indexing protocol.
-	"""
+def _currentSynth():
 	try:
-		ser.reset_input_buffer()
+		return synthDriverHandler.getSynth()
 	except Exception:
-		pass
-	try:
-		# Include a delimiter (space) after the query; some firmware variants require it.
-		ser.write(_SETTING_QUERY_COMMAND + b" ")
-		try:
-			ser.flush()
-		except Exception:
-			pass
-	except Exception:
-		return False
-	deadline = time.monotonic() + max(0.05, float(timeout))
-	hexDigits = b"0123456789abcdefABCDEF"
-	while time.monotonic() < deadline:
-		try:
-			first = ser.read(1)
-		except Exception:
-			return False
-		if not first or first == _NAK:
-			continue
-		if first != _SETTING_RESPONSE_PREFIX:
-			continue
-		try:
-			rest = ser.read(2)
-		except Exception:
-			return False
-		if len(rest) != 2:
-			return False
-		if rest[0:1] not in hexDigits or rest[1:2] not in hexDigits:
-			return False
-		return True
-	return False
+		return None
 
 
-def _probeApolloIndexResponse(ser, *, command: bytes, timeout: float = 0.35) -> bool:
-	"""Best-effort probe that matches Apollo indexing response shape (IabT/M)."""
-	try:
-		ser.reset_input_buffer()
-	except Exception:
-		pass
-	try:
-		ser.write(_MUTE)
-		try:
-			ser.flush()
-		except Exception:
-			pass
-	except Exception:
-		return False
-	try:
-		# Include a delimiter (space) after the query; some firmware variants require it.
-		ser.write(command + b" ")
-		try:
-			ser.flush()
-		except Exception:
-			pass
-	except Exception:
-		return False
-	deadline = time.monotonic() + max(0.05, float(timeout))
-	while time.monotonic() < deadline:
-		try:
-			first = ser.read(1)
-		except Exception:
-			return False
-		if not first or first == _NAK:
-			continue
-		if first != _INDEX_RESPONSE_PREFIX:
-			continue
-		try:
-			rest = ser.read(3)
-		except Exception:
-			return False
-		if len(rest) != 3:
-			return False
-		hexDigits = b"0123456789abcdefABCDEF"
-		if rest[0:1] not in hexDigits or rest[1:2] not in hexDigits:
-			return False
-		if rest[2:3] not in (b"T", b"M", b"t", b"m"):
-			return False
-		return True
-	return False
+def _matchesPort(port: str, active: Optional[str]) -> bool:
+	return bool(active and (port == _AUTO_PORT or port.casefold() == active.casefold()))
 
 
-def _testApolloConnection(*, port: str, baud: int) -> tuple[bool, Optional[str]]:
-	serial = _importSerial()
-	if serial is None:
-		return False, None
-	baudRate = 9600
+class _ConnectionTest:
+	"""Snapshot the user's choices on the UI thread. The worker never writes settings."""
 
-	candidatePorts: list[str] = []
+	def __init__(self, port: str, baud: int):
+		self.port = port
+		self.baud = baud
+		self.stop = threading.Event()
+		self.profile = _profileKey()
+		self.synth = _currentSynth()
+		self.active = _connectedPort()
+		self.settings = _readCurrentPortAndBaud()
+		self.preferred, self.mode = _readHint()
+		self.hint: tuple[str, str] | None = None
+
+	def isCurrent(self) -> bool:
+		return (
+			not self.stop.is_set()
+			and self.profile == _profileKey()
+			and self.synth is _currentSynth()
+			and self.active == _connectedPort()
+			and self.settings == _readCurrentPortAndBaud()
+			and (self.preferred, self.mode) == _readHint()
+		)
+
+
+def _testApolloConnection(
+	*, port: str, baud: int, test: _ConnectionTest | None = None
+) -> tuple[Optional[str], str]:
+	"""Return (port with an Apollo or None, message for the user). Can take a few seconds."""
+	# Delay the import until NVDA has finished loading add-ons and their module paths.
+	from synthDrivers.apollo2 import connection
+
 	port = (port or "").strip() or _AUTO_PORT
-	if port != _AUTO_PORT:
-		candidatePorts = [port]
-	else:
-		candidatePorts = [p for p, _ in _getComPorts() if p != _AUTO_PORT]
+	if test is None:
+		test = _ConnectionTest(port, baud)
+	active = test.active
+	if _matchesPort(port, active):
+		# The driver holds the port open, so an independent check would only find it busy.
+		return active, _("Apollo is already in use on {port}.").format(port=active)
 
-	for candidate in candidatePorts:
+	if port != _AUTO_PORT:
+		ports = [(port, "")]
+	else:
+		entries = _getComPorts()
+		if entries is None:
+			ports = [(test.preferred, "")] if test.preferred else []
+		else:
+			ports = [entry for entry in entries if entry[0] != _AUTO_PORT]
+	result = connection.find_apollo(
+		ports,
+		baudrate=baud,
+		write_timeout=0.3,
+		max_duration=4.0,
+		preferred_port=test.preferred,
+		preferred_mode=test.mode,
+		stop_event=test.stop,
+		log=log,
+	)
+	if result.serial is not None:
 		try:
-			ser = serial.serial_for_url(  # type: ignore[attr-defined]
-				candidate,
-				baudrate=baudRate,
-				timeout=0.1,
-				write_timeout=0.3,
-				rtscts=False,
-				dsrdtr=False,
-				xonxoff=False,
-			)
-		except Exception:
-			continue
-		try:
-			_configureSerialForApollo(ser)
-			# Match the synth driver: identify the device with the harmless "@V?" setting query
-			# first, and fall back to the indexing query for ROMs that only answer that one.
-			if _probeApolloSettingResponse(ser, timeout=0.35):
-				return True, candidate
-			for cmd in _INDEX_QUERY_COMMANDS:
-				if _probeApolloIndexResponse(ser, command=cmd, timeout=0.35):
-					return True, candidate
+			test.hint = (result.port, result.serial.rts_mode)
 		finally:
-			try:
-				ser.close()
-			except Exception:
-				pass
-	return False, None
+			result.serial.close()
+		return result.port, _("Apollo found on {port}.").format(port=result.port)
+
+	reasons = result.failures
+	log.info("Apollo connection test failed: %s", result.describe())
+	if not reasons or all(reason == connection.MISSING for reason in reasons.values()):
+		return None, _(
+			"No serial port found. Check that the USB adapter is plugged in and its driver is installed."
+		)
+	silent = [name for name, reason in reasons.items() if reason in (connection.SILENT, connection.TIMEOUT)]
+	busy = [name for name, reason in reasons.items() if reason == connection.BUSY]
+	message = _("Apollo not found.")
+	if silent:
+		message += " " + _(
+			"No answer on {ports}. Check that Apollo is switched on and the cable is connected."
+		).format(ports=", ".join(silent))
+	if busy:
+		message += " " + _(
+			"Used by another program: {ports}. Close it, or turn off automatic braille display detection."
+		).format(ports=", ".join(busy))
+	if not silent and not busy:
+		message += " " + _("Windows could not open: {ports}.").format(ports=", ".join(reasons))
+	return None, message
+
+
+def _testInBackground(test: _ConnectionTest, whenDone) -> None:
+	"""Do the I/O in a worker; verify ownership again in the queued UI callback."""
+
+	def run() -> None:
+		if test.stop.is_set():
+			return
+		try:
+			outcome = _testApolloConnection(port=test.port, baud=test.baud, test=test)
+		except Exception:
+			log.error("Apollo connection test failed", exc_info=True)
+			outcome = None, _("Apollo not found.")
+		if not test.stop.is_set():
+			wx.CallAfter(whenDone, test, *outcome)
+
+	ui.message(_("Looking for Apollo, please wait."))
+	threading.Thread(target=run, name="apolloConnectionTest", daemon=True).start()
 
 
 def _getSpeechSection():
@@ -283,31 +222,45 @@ def _ensureSpeechSynthSection():
 	return driverSection
 
 
-def _readCurrentPortAndBaud() -> tuple[str, int]:
-	port = _AUTO_PORT
-	baud = 9600
-	driverSection = _ensureSpeechSynthSection()
-	if driverSection is None:
-		return port, baud
+def _readSettings():
+	# Opening or cancelling a dialog must not even create a missing config section.
 	try:
-		port = str(driverSection.get("port") or _AUTO_PORT).strip() or _AUTO_PORT
+		speech = _getSpeechSection()
+		section = speech.get(_SYNTH_NAME) if speech is not None else None
+		return section if section is not None else {}
 	except Exception:
-		port = _AUTO_PORT
-	baud = 9600
-	return port, baud
+		return {}
 
 
-def _writePortAndBaud(*, port: str, baud: int) -> bool:
+def _readCurrentPortAndBaud() -> tuple[str, int]:
+	return str(_readSettings().get("port") or _AUTO_PORT).strip() or _AUTO_PORT, 9600
+
+
+def _readHint():
+	section = _readSettings()
+	return section.get("lastDetectedPort"), section.get("lastRtsMode")
+
+
+def _rememberHint(hint: tuple[str, str] | None) -> None:
+	if hint is None:
+		return
+	try:
+		section = _ensureSpeechSynthSection()
+		if section is not None:
+			section["lastDetectedPort"], section["lastRtsMode"] = hint
+	except Exception:
+		log.debugWarning("Could not remember the Apollo port", exc_info=True)
+
+
+def _writePortAndBaud(*, port: str, baud: int, hint: tuple[str, str] | None = None) -> bool:
 	driverSection = _ensureSpeechSynthSection()
 	if driverSection is None:
 		return False
 	try:
 		driverSection["port"] = (port or "").strip() or _AUTO_PORT
 		driverSection["baudRate"] = "9600"
-		try:
-			config.conf.save()
-		except Exception:
-			pass
+		_rememberHint(hint)
+		config.conf.save()
 		return True
 	except Exception:
 		return False
@@ -357,16 +310,16 @@ if wx is not None and gui is not None and config is not None:
 		def __init__(self, parent):
 			super().__init__(parent, title=_("Apollo 2: Serial connection"))
 
-			currentPort, currentBaud = _readCurrentPortAndBaud()
-			portChoices = _getComPorts()
-			portLabels = [label for _, label in portChoices]
-			self._portValues = [value for value, _ in portChoices]
-
-			self._portChoice = wx.Choice(self, choices=portLabels)
-			try:
-				self._portChoice.SetSelection(self._portValues.index(currentPort))
-			except Exception:
-				self._portChoice.SetSelection(0)
+			currentPort, _currentBaud = _readCurrentPortAndBaud()
+			portChoices = _getComPorts() or [(_AUTO_PORT, _("Auto (detect)"))]
+			# Keep a manually chosen port selectable even while its adapter is unplugged.
+			values = [value.casefold() for value, label in portChoices]
+			if currentPort.casefold() not in values:
+				portChoices.append((currentPort, currentPort))
+				values.append(currentPort.casefold())
+			self._portValues = [value for value, label in portChoices]
+			self._portChoice = wx.Choice(self, choices=[label for value, label in portChoices])
+			self._portChoice.SetSelection(values.index(currentPort.casefold()))
 
 			baudLabels = [str(b) for b in _SUPPORTED_BAUD_RATES]
 			self._baudLabel = wx.StaticText(self, label=baudLabels[0] if baudLabels else "9600")
@@ -389,10 +342,12 @@ if wx is not None and gui is not None and config is not None:
 			)
 			sizer.Add(self._disableBrailleAutoDetectCheck, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
+			self._test: _ConnectionTest | None = None
+			self._tested: _ConnectionTest | None = None
 			self._testButton = wx.Button(self, label=_("Test connection"))
+			sizer.Add(self._testButton, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
 			buttons = wx.StdDialogButtonSizer()
-			buttons.AddButton(self._testButton)
 			buttons.AddButton(wx.Button(self, wx.ID_OK))
 			buttons.AddButton(wx.Button(self, wx.ID_CANCEL))
 			buttons.Realize()
@@ -400,25 +355,42 @@ if wx is not None and gui is not None and config is not None:
 			self.SetSizerAndFit(sizer)
 
 			self._testButton.Bind(wx.EVT_BUTTON, self._onTest)
+			self._portChoice.Bind(wx.EVT_CHOICE, self._invalidateTest)
+			self.Bind(wx.EVT_CLOSE, self._invalidateTest)
+
+		def _invalidateTest(self, evt=None):
+			if self._test is not None:
+				self._test.stop.set()
+				self._test = None
+			self._tested = None
+			if evt is not None:
+				evt.Skip()
 
 		def _onTest(self, evt):
-			port, baud, _ = self.getValues()
-			ok, detectedPort = _testApolloConnection(port=port, baud=baud)
-			if ok:
-				if detectedPort and detectedPort in self._portValues:
-					try:
-						self._portChoice.SetSelection(self._portValues.index(detectedPort))
-					except Exception:
-						pass
-				try:
-					ui.message(_("Apollo detected."))
-				except Exception:
-					pass
-			else:
-				try:
-					ui.message(_("Apollo not detected on the selected port/baud."))
-				except Exception:
-					pass
+			if self._test is not None:
+				return
+			port, baud, _disableBraille = self.getValues()
+			# The button stays enabled: disabling it would take keyboard focus away.
+			self._tested = None
+			self._test = _ConnectionTest(port, baud)
+			_testInBackground(self._test, self._onTestDone)
+
+		def _onTestDone(self, test: _ConnectionTest, detectedPort: Optional[str], message: str):
+			if not self or test is not self._test:
+				return
+			self._test = None
+			if not test.isCurrent() or self.getValues()[:2] != (test.port, test.baud):
+				return
+			# Detection is only a hint, never a request to change the selection.
+			if detectedPort:
+				self._tested = test
+			ui.message(message)
+
+		def getHint(self) -> tuple[str, str] | None:
+			test = self._tested
+			if test is not None and test.isCurrent() and self.getValues()[:2] == (test.port, test.baud):
+				return test.hint
+			return None
 
 		def getValues(self) -> tuple[str, int, bool]:
 			port = _AUTO_PORT
@@ -440,6 +412,9 @@ if wx is not None and gui is not None and config is not None:
 
 		def __init__(self):
 			super().__init__()
+			self._terminated = False
+			self._switchTest: _ConnectionTest | None = None
+			self._dialog: _SerialConfigDialog | None = None
 			self._menuItem: Optional[int] = None
 			try:
 				tray = gui.mainFrame.sysTrayIcon  # type: ignore[union-attr]
@@ -450,7 +425,17 @@ if wx is not None and gui is not None and config is not None:
 			except Exception:
 				self._menuItem = None
 
+		def _cancelSwitch(self):
+			if self._switchTest is not None:
+				self._switchTest.stop.set()
+				self._switchTest = None
+
 		def terminate(self):
+			self._terminated = True
+			self._cancelSwitch()
+			if self._dialog:
+				self._dialog._invalidateTest()
+				self._dialog.EndModal(wx.ID_CANCEL)
 			try:
 				if self._menuItem is not None:
 					tray = gui.mainFrame.sysTrayIcon  # type: ignore[union-attr]
@@ -486,19 +471,35 @@ if wx is not None and gui is not None and config is not None:
 			gesture="kb:NVDA+shift+p",
 		)
 		def script_configureSerial(self, gesture):
-			parent = getattr(gui, "mainFrame", None)
-			dlg = _SerialConfigDialog(parent)
-			try:
-				if dlg.ShowModal() != wx.ID_OK:
-					return
-				port, baud, disableBrailleAutoDetect = dlg.getValues()
-			finally:
-				try:
-					dlg.Destroy()
-				except Exception:
-					pass
+			self._cancelSwitch()
+			wx.CallAfter(self._showSerialConfig)
 
-			if _writePortAndBaud(port=port, baud=baud):
+		def _showSerialConfig(self):
+			if self._terminated or self._dialog is not None:
+				return
+			self._cancelSwitch()
+			profile = _profileKey()
+			settings = _readCurrentPortAndBaud()
+			parent = gui.mainFrame
+			parent.prePopup()
+			try:
+				dlg = _SerialConfigDialog(parent)
+				self._dialog = dlg
+				try:
+					if dlg.ShowModal() != wx.ID_OK:
+						return
+					port, baud, disableBrailleAutoDetect = dlg.getValues()
+					hint = dlg.getHint()
+				finally:
+					dlg._invalidateTest()
+					self._dialog = None
+					dlg.Destroy()
+			finally:
+				parent.postPopup()
+
+			if self._terminated or profile != _profileKey() or settings != _readCurrentPortAndBaud():
+				return
+			if _writePortAndBaud(port=port, baud=baud, hint=hint):
 				try:
 					ui.message(_("Apollo 2 settings saved."))
 				except Exception:
@@ -518,27 +519,35 @@ if wx is not None and gui is not None and config is not None:
 			gesture="kb:NVDA+shift+a",
 		)
 		def script_switchToApollo2(self, gesture):
-			if synthDriverHandler is None:
+			if self._terminated or self._dialog is not None or synthDriverHandler is None:
 				return
+			if self._switchTest is not None:
+				if self._switchTest.isCurrent():
+					return
+				self._cancelSwitch()
 			port, baud = _readCurrentPortAndBaud()
-			ok, _detected = _testApolloConnection(port=port, baud=baud)
-			if not ok:
-				try:
-					ui.message(_("Apollo not detected; not switching synthesizer."))
-				except Exception:
-					pass
+			if _matchesPort(port, _connectedPort()):
+				ui.message(_("Apollo 2 active."))
 				return
+			self._switchTest = _ConnectionTest(port, baud)
+			_testInBackground(self._switchTest, self._onSwitchTestDone)
+
+		def _onSwitchTestDone(self, test: _ConnectionTest, detectedPort: Optional[str], message: str):
+			if self._terminated or test is not self._switchTest:
+				return
+			self._switchTest = None
+			if not test.isCurrent():
+				return
+			if not detectedPort:
+				ui.message(message)
+				return
+			_rememberHint(test.hint)
 			try:
-				synthDriverHandler.setSynth(_SYNTH_NAME)
-				try:
-					ui.message(_("Apollo 2 active."))
-				except Exception:
-					pass
+				switched = synthDriverHandler.setSynth(_SYNTH_NAME)
 			except Exception:
-				try:
-					ui.message(_("Failed to switch synthesizer to Apollo 2."))
-				except Exception:
-					pass
+				log.error("Could not switch to Apollo 2", exc_info=True)
+				switched = False
+			ui.message(_("Apollo 2 active.") if switched else _("Failed to switch synthesizer to Apollo 2."))
 
 else:
 

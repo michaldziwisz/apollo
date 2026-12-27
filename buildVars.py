@@ -20,12 +20,12 @@ addon_info = AddonInfo(
 	addon_description=_(
 		"Adds support for Dolphin Apollo 2 / PC 2 Card / Juno serial speech synthesizers."
 	),
-	addon_version="0.1.106",
+	addon_version="0.1.107-test1",
 	# Translators: What's new content for the add-on version to be shown in the add-on store.
 	addon_changelog=_(
-		"Detect the Apollo consistently in the driver and in the connection test."
+		"Test build: USB serial adapters, verified detection, accurate speech indexes and Polish language support."
 	),
-	addon_author="PomPa <Kontakt@napompuj.SE>",
+	addon_author="PomPa <Kontakt@napompuj.SE>, Kamil Żak",
 	addon_url="https://github.com/michaldziwisz/apollo",
 	addon_sourceURL="https://github.com/michaldziwisz/apollo",
 	addon_docFileName="readme.html",
