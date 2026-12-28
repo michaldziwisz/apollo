@@ -74,6 +74,8 @@ _UNANSWERED_POLLS_LIMIT = 12
 _SPEECH_START_GRACE_SECONDS = 0.35
 _ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS = 5.0
 _ROM_INFO_REQUEST_TIMEOUT_SECONDS = 2.0
+_ROM_CONFIRM_TIMEOUT_SECONDS = 0.25
+_ROM_RETRY_GRACE_SECONDS = 0.05
 _ROM_INFO_CONNECT_TIMEOUT_SECONDS = 0.6
 # Repeated scans must not keep unrelated serial devices busy while Apollo is switched off.
 _CONNECT_BACKOFF_MAX_SECONDS = 3.0
@@ -604,9 +606,10 @@ class SynthDriver(BaseSynthDriver):
 		self._romInfoLock = threading.Lock()
 		self._romInfoBySlot: dict[str, _RomSlotInfo] = {}
 		self._romInfoLastRequest = 0.0
-		self._retryRomInfo = False
+		self._romQueryPending = False
 		self._activeRom: Optional[str] = None
 		self._romReply = threading.Event()
+		self._romListStarted = threading.Event()
 
 		self._rate = 3
 		self._pitch = 8
@@ -826,6 +829,7 @@ class SynthDriver(BaseSynthDriver):
 				with self._romInfoLock:
 					self._romInfoBySlot.clear()
 					self._activeRom = None
+					self._romQueryPending = False
 					self._romInfoLastRequest = 0.0
 				self._romReply.set()
 				self._needsSoftReset = True
@@ -993,31 +997,32 @@ class SynthDriver(BaseSynthDriver):
 					return False
 				with self._romInfoLock:
 					self._romInfoBySlot = roms
-					self._retryRomInfo = not roms
+					self._romQueryPending = False
 					self._activeRom = None
-					self._romInfoLastRequest = time.monotonic()
+					self._romInfoLastRequest = 0.0
+					self._romReply.clear()
 				self._connectFailureCount = 0
 				self._connectBackoffUntil = 0.0
 				self._unansweredPolls = 0
 				self._needsRomSwitch = True
 				self._requireSettingsSync()
 				self._serial = ser
-			log.info(
-				f"Apollo connected on {result.port}, RTS mode {ser.rts_mode}, "
-				f"ROM {self._getEffectiveRom() or 'unchanged'}"
-			)
+			log.info(f"Apollo connected on {result.port}, RTS mode {ser.rts_mode}")
 			if not probeStop.is_set():
 				self._rememberConnection(ser, profileEpoch)
 			return True
 
-	def _readRomInfo(self, ser, stopped) -> dict[str, _RomSlotInfo]:
+	def _readRomInfo(self, ser: serial.Serial, stopped: threading.Event) -> dict[str, _RomSlotInfo]:
 		"""Read afresh from this handle only. A bare @L can consume the next command."""
 		ser.reset_input_buffer()
 		self._writeFull(ser, b"@L\r")
 		deadline = time.monotonic() + _ROM_INFO_CONNECT_TIMEOUT_SECONDS
 		while time.monotonic() < deadline and not stopped.is_set() and not self._stopEvent.is_set():
 			if ser.read(1) == b"L":
-				return self._parseLanguageList(ser, deadline) or {}
+				roms, following = self._parseLanguageList(ser, deadline)
+				while following == b"L" and not stopped.is_set():
+					roms, following = self._parseLanguageList(ser, deadline)
+				return roms
 		return {}
 
 	def _suspendPolling(self, seconds: float) -> None:
@@ -1074,8 +1079,82 @@ class SynthDriver(BaseSynthDriver):
 				return False
 			return True
 
+		def confirmRom(ser: serial.Serial) -> bool:
+			# Retry early but leave a full reply window after the second query.
+			# A late reply remains valid on this handle; never repeat the selection.
+			with self._serialLock:
+				if self._serial is not ser:
+					return False
+				with self._romInfoLock:
+					self._romReply.clear()
+					self._romQueryPending = True
+			for timeout in (_ROM_CONFIRM_TIMEOUT_SECONDS / 2, _ROM_CONFIRM_TIMEOUT_SECONDS):
+				if not writeBytes(ser, b"@=? ", cancelable=False, generation=0):
+					return False
+				if self._romReply.wait(timeout):
+					return ser is self._getSerial()
+			with self._romInfoLock:
+				if self._romQueryPending:
+					self._romInfoLastRequest = time.monotonic()
+					log.info("Apollo: ROM not confirmed (@=?); retrying when idle")
+			return ser is self._getSerial()
+
+		def recoverRom() -> bool:
+			"""Retry only the missing read. Return True if Auto now needs a settings sync."""
+			# Only the writer runs this, so another speech write cannot race the
+			# idle check. A late list must not switch ROMs and wipe pending marks.
+			with self._indexLock:
+				if self._pendingIndexes:
+					return False
+			with self._serialLock:
+				ser = self._serial
+				if ser is None or self._needsSettingsSync:
+					return False
+				with self._romInfoLock:
+					if self._activeRom is not None:
+						return False
+					missingList = not self._romInfoBySlot
+					pending = self._romQueryPending
+					firstRetry = not self._romInfoLastRequest
+					if missingList or pending:
+						now = time.monotonic()
+						elapsed = now - self._romInfoLastRequest
+						if not firstRetry and elapsed < _ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS:
+							return False
+						self._romInfoLastRequest = now
+						if missingList:
+							self._romListStarted.clear()
+			# Apollo is half duplex. Leave RTS low for the reply before writing
+			# another utterance, but don't wait for an entire list if none starts.
+			if pending:
+				if writeBytes(ser, b"@=? ", cancelable=False, generation=0):
+					self._romReply.wait(_ROM_RETRY_GRACE_SECONDS)
+				return False
+			if missingList:
+				if not writeBytes(ser, b"@L\r", cancelable=False, generation=0):
+					return False
+				if not firstRetry and not self._romListStarted.wait(_ROM_RETRY_GRACE_SECONDS):
+					return False
+				if not self._romReply.wait(_ROM_CONFIRM_TIMEOUT_SECONDS) or self._getSerial() is not ser:
+					return False
+			# The list arrived after the initial sync. A manual selection has
+			# already been sent; only a newly matched automatic choice needs one.
+			if self._rom == _AUTO_SETTING and self._getEffectiveRom():
+				self._needsRomSwitch = True
+				self._requireSettingsSync()
+				return True
+			_ = confirmRom(ser)
+			return False
+
 		while True:
-			item = self._writeQueue.get()
+			# No queued retries to survive a cancel or a change of port.
+			waitingForRom = self._activeRom is None and not self._needsSettingsSync
+			try:
+				item = self._writeQueue.get(timeout=0.1 if waitingForRom else None)
+			except queue.Empty:
+				if recoverRom():
+					self._queueSettingsSync()
+				continue
 			if item is None:
 				return
 			if item.cancelable and (item.generation != self._cancelGeneration or item.generation == self._failedGeneration):
@@ -1100,7 +1179,9 @@ class SynthDriver(BaseSynthDriver):
 				self._suspendPollingAfterWrite(len(item.data))
 				continue
 
-			if item.isSettingsSync:
+			# Say All can feed the next utterance before the queue times out.
+			# Retry at a safe boundary too, keeping this item in order.
+			if item.isSettingsSync or (item.indexes and self._activeRom is None and recoverRom()):
 				try:
 					while self._needsSettingsSync and not self._stopEvent.is_set():
 						# Coalesce rapid setting changes (e.g. scrolling through formant tuning values)
@@ -1127,25 +1208,21 @@ class SynthDriver(BaseSynthDriver):
 
 						# Selecting a ROM may reset the synth; apply ROM selection before syncing settings.
 						if self._needsRomSwitch:
-							rom = self._getEffectiveRom()
-							if rom and not writeBytes(
-								ser,
-								f"@={rom}, ".encode("ascii", "ignore") + _CR,
-								cancelable=False,
-								generation=item.generation,
-								flush=True,
-							):
-								break
-							# Only a reply from this device confirms the language in use.
 							with self._romInfoLock:
-								self._activeRom = None
-								self._romReply.clear()
-							if not writeBytes(ser, b"@=? ", cancelable=False, generation=item.generation):
-								break
-							self._romReply.wait(_INDEX_REPLY_TIMEOUT_SECONDS)
-							if ser is not self._getSerial():
-								break
+								hasList = bool(self._romInfoBySlot)
+							if hasList or self._rom != _AUTO_SETTING:
+								rom = self._getEffectiveRom()
+								log.info(f"Apollo: ROM target: {rom or 'unchanged'}")
+								if rom and not writeBytes(
+									ser, f"@={rom}, ".encode("ascii") + _CR,
+									cancelable=False, generation=item.generation, flush=True,
+								):
+									break
+								if hasList and not confirmRom(ser):
+									break
 							self._needsRomSwitch = False
+							if not hasList:
+								log.info("Apollo: ROM not confirmed (missing @L); retrying when idle")
 
 						formantDeltasSnapshot = list(self._formantDeltas)
 						needsSoftReset = self._needsSoftReset
@@ -1193,8 +1270,10 @@ class SynthDriver(BaseSynthDriver):
 							time.sleep(0.01)
 				finally:
 					# Allow a new sync item to be queued if needed.
-					self._settingsSyncQueued = False
-				continue
+					if item.isSettingsSync:
+						self._settingsSyncQueued = False
+				if item.isSettingsSync:
+					continue
 
 			if item.isFormantSync:
 				try:
@@ -1379,9 +1458,7 @@ class SynthDriver(BaseSynthDriver):
 				generation = self._cancelGeneration
 				shouldPoll = bool(self._pendingIndexes)
 				stalled = shouldPoll and now > self._progressDeadline
-			if not shouldPoll and ser is not None and self._retryRomInfo and self._writeQueue.empty():
-				if now - self._romInfoLastRequest >= _ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS:
-					self._queueRomInfoRequestIfNeeded()
+
 			if not shouldPoll or ser is None or not self._writeQueue.empty():
 				self._stopEvent.wait(0.02)
 				continue
@@ -1443,30 +1520,56 @@ class SynthDriver(BaseSynthDriver):
 				continue
 
 			if first == b"=":
+				# One USB read may contain only the first digit. Do not eat the
+				# start of a new frame if the original reply was cut short.
+				digits = bytearray()
+				deadline = time.monotonic() + _ROM_CONFIRM_TIMEOUT_SECONDS
 				try:
-					digits = ser.read(2)
+					while len(digits) < 2 and time.monotonic() < deadline and ser is self._getSerial():
+						byte = ser.read(1)
+						if not byte:
+							continue
+						if not byte.isdigit():
+							nextByte = byte
+							break
+						digits.extend(byte)
 				except Exception:
 					self._disconnect(ser)
 					continue
-				if is_index_counter(digits):
-					with self._serialLock:
-						if self._serial is ser:
-							with self._romInfoLock:
-								self._activeRom = str(decode_swapped_hex_byte(digits))
-								self._romReply.set()
+				if len(digits) != 2:
+					continue
+				slot = str(decode_swapped_hex_byte(bytes(digits)))
+				with self._serialLock:
+					if self._serial is not ser:
+						continue
+					with self._romInfoLock:
+						info = self._romInfoBySlot.get(slot)
+						if not self._romQueryPending or info is None:
+							continue
+						self._activeRom = slot
+						self._romQueryPending = False
+						self._romReply.set()
+				log.info(f"Apollo: confirmed ROM {slot}, language code {info.languageCode}")
 			elif first == b"L":
-				roms = self._parseLanguageList(ser, time.monotonic() + _ROM_INFO_REQUEST_TIMEOUT_SECONDS)
+				if ser is not self._getSerial():
+					continue
+				self._romListStarted.set()
+				try:
+					deadline = time.monotonic() + _ROM_INFO_REQUEST_TIMEOUT_SECONDS
+					roms, nextByte = self._parseLanguageList(ser, deadline)
+				except Exception:
+					self._disconnect(ser)
+					continue
 				if roms:
 					with self._serialLock:
 						if self._serial is not ser:
 							continue
 						with self._romInfoLock:
-							self._romInfoBySlot = roms
-							self._retryRomInfo = False
-					self._touchSettingsRevision()
-					self._needsRomSwitch = True
-					self._requireSettingsSync()
-					self._queueSettingsSync()
+							# Ignore duplicates. Only the writer may select a ROM,
+							# and only when no speech indexes are outstanding.
+							if not self._romInfoBySlot:
+								self._romInfoBySlot = roms
+								self._romReply.set()
 
 	def _clearIndexes(self) -> None:
 		with self._indexLock:
@@ -1900,7 +2003,6 @@ class SynthDriver(BaseSynthDriver):
 		if self._getSerial() is None:
 			# Never block the UI thread (Voice Settings dialog) on serial I/O.
 			self._startBackgroundConnect()
-		self._queueRomInfoRequestIfNeeded()
 		with self._romInfoLock:
 			infoBySlot = dict(self._romInfoBySlot)
 
@@ -2328,93 +2430,46 @@ class SynthDriver(BaseSynthDriver):
 	def _set_formantIvDelta(self, value: str | int) -> None:
 		self._setFormantDelta(9, value)
 
-	def _queueRomInfoRequestIfNeeded(self, *, force: bool = False) -> None:
-		if self._getSerial() is None:
-			return
-		with self._romInfoLock:
-			hasInfo = bool(self._romInfoBySlot)
-			lastRequest = self._romInfoLastRequest
-		if hasInfo and not force:
-			return
-		with self._indexLock:
-			if self._isSpeaking or self._pendingIndexes:
-				# The request pauses index polling, which would interrupt continuous reading.
-				return
-		now = time.monotonic()
-		if not force and now - lastRequest < _ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS:
-			return
-		with self._romInfoLock:
-			self._romInfoLastRequest = now
-			self._retryRomInfo = False
-		self._suspendPolling(_ROM_INFO_CONNECT_TIMEOUT_SECONDS)
-		self._queueWrite(b"@L\r")
-
-	def _parseLanguageList(self, ser, deadline: float) -> Optional[dict[str, _RomSlotInfo]]:
-
-		def readByte() -> bytes:
-			while time.monotonic() < deadline and not self._stopEvent.is_set():
-				b = ser.read(1)
-				if b:
-					return b
-			return b""
-
-		def readSwappedHexByte() -> int:
-			digits = bytearray()
-			while len(digits) < 2 and time.monotonic() < deadline and not self._stopEvent.is_set():
-				b = readByte()
-				if not b:
-					continue
-				if b in b"0123456789abcdefABCDEF":
-					digits.extend(b)
-					continue
-			if len(digits) != 2:
-				raise TimeoutError
-			return decode_swapped_hex_byte(bytes(digits))
-
-		def readNonSeparator() -> bytes:
-			while time.monotonic() < deadline and not self._stopEvent.is_set():
-				b = readByte()
-				if not b:
-					continue
-				if b in b", \t\r\n":
-					continue
-				return b
-			return b""
-
-		try:
-			recordCount = readSwappedHexByte()
-			recordSize = readSwappedHexByte()
-			if not 1 <= recordCount <= len(_ROM_SLOTS) or recordSize < 5:
-				return
-
-			total = recordCount * recordSize
-			firstData = readNonSeparator()
-			if not firstData:
-				return
-
-			data = bytearray(firstData)
-			while len(data) < total and time.monotonic() < deadline and not self._stopEvent.is_set():
-				chunk = ser.read(total - len(data))
-				if not chunk:
-					continue
-				data.extend(chunk)
-			if len(data) < total:
-				return
-		except Exception:
-			log.debugWarning("Failed to parse Apollo language list (@L) response", exc_info=True)
-			return
+	def _parseLanguageList(self, ser: serial.Serial, deadline: float) -> tuple[dict[str, _RomSlotInfo], bytes]:
+		"""Return complete records only. Give a following reply back to the reader."""
+		header = bytearray()
+		data = bytearray()
+		recordCount = recordSize = 0
+		while time.monotonic() < deadline and ser.is_open and not self._stopEvent.is_set():
+			byte = ser.read(1)
+			if not byte:
+				continue
+			if not data and (byte == b"," or byte.isspace()):
+				continue
+			if len(header) < 4:
+				if byte not in b"0123456789abcdefABCDEF":
+					return {}, byte
+				header.extend(byte)
+				if len(header) == 4:
+					recordCount = decode_swapped_hex_byte(bytes(header[:2]))
+					recordSize = decode_swapped_hex_byte(bytes(header[2:]))
+					if not 1 <= recordCount <= len(_ROM_SLOTS) or recordSize < 5:
+						return {}, b""
+				continue
+			# Never pad a truncated list with a slot, index or subsequent list reply.
+			if byte in (b"I", b"=", b"L") or not 32 <= byte[0] <= 126:
+				return {}, byte
+			if len(data) % recordSize < 5 and not byte.isdigit():
+				return {}, b""
+			data.extend(byte)
+			if len(data) == recordCount * recordSize:
+				break
+		else:
+			return {}, b""
 
 		parsed: dict[str, _RomSlotInfo] = {}
-		for index in range(min(recordCount, len(_ROM_SLOTS))):
+		for index in range(recordCount):
 			slot = str(index + 1)
 			start = index * recordSize
 			end = start + recordSize
 			rec = bytes(data[start:end])
 
-			langCodeBytes = rec[:5]
-			languageCode = None
-			if len(langCodeBytes) == 5 and all(48 <= b <= 57 for b in langCodeBytes):
-				languageCode = langCodeBytes.decode("ascii")
+			languageCode = rec[:5].decode("ascii")
 
 			extension = None
 			if recordSize >= 6:
@@ -2424,7 +2479,7 @@ class SynthDriver(BaseSynthDriver):
 
 			engineVersion = rec[6:10] if recordSize >= 10 else b""
 			languageVersion = rec[10:14] if recordSize >= 14 else b""
-			nvdaLanguage = _apolloLanguageCodeToNvdaLanguage(languageCode) if languageCode else None
+			nvdaLanguage = _apolloLanguageCodeToNvdaLanguage(languageCode)
 
 			parsed[slot] = _RomSlotInfo(
 				slot=slot,
@@ -2435,7 +2490,7 @@ class SynthDriver(BaseSynthDriver):
 				nvdaLanguage=nvdaLanguage,
 			)
 
-		return parsed
+		return parsed, b""
 
 	def _getRomForNvdaLanguage(self, requestedLang: str) -> Optional[str]:
 		requested = _normalizeNvdaLang(requestedLang)

@@ -391,6 +391,203 @@ def potwierdzenie_rom():
     d.terminate()
 
 
+_POLSKA_LISTA = b"L70E0" + b"00048002020103" * 7 + b"\r"
+
+
+def _odpowiedzi(a, polecenie, *proby):
+    """Zastąp tylko wskazane odpowiedzi. Każda próba to pary (opóźnienie, bajty) lub cisza."""
+    odbierz = a.odbierz
+    pozostale = iter(proby)
+
+    def odpowiedz(dane):
+        zwykle = odbierz(dane)
+        if dane == polecenie:
+            fragmenty = next(pozostale, None)
+            if fragmenty is not None:
+                teraz = time.monotonic()
+                return [(teraz + opoznienie, bajty) for opoznienie, bajty in fragmenty]
+        return zwykle
+
+    a.odbierz = odpowiedz
+
+
+def _sprawdz_liczby(d, a, polski):
+    # Osobne wypowiedzi NVDA. Wzorzec to bajty Apollo, nie wynik badanego kodera.
+    przed = len(a.wypowiedziane)
+    oczekiwane = []
+    for rozwijaj in (True, False):
+        d._set_expandNumbers(rozwijaj)
+        liczba = b"sto dwadzie\x9ecia trzy" if rozwijaj else b"123"
+        bajty = (b"sze\x9e\x8d", b"dziewi\x91\x8d", liczba) if polski else (b"6", b"9", b"123")
+        for tekst, wynik in zip(("6", "9", "123"), bajty):
+            d.speak([tekst, s.IndexCommand(len(oczekiwane) + 1)])
+            oczekiwane.append(wynik)
+    s.koniec.zdarzenia.get(timeout=4)
+    teksty = [t for _, _, t in a.wypowiedziane[przed:]]
+    assert teksty == oczekiwane, (teksty, oczekiwane)
+    assert [s.indeks.zdarzenia.get_nowait()[1] for _ in oczekiwane] == list(range(1, 7))
+    assert s.indeks.zdarzenia.empty()
+
+
+def rom_pierwsza_odpowiedz_i_restart():
+    a = s.Apollo(tryby=("software",), jezyki=_POLSKA_LISTA)
+    s.ustaw({"COM3": (a, "Prolific")}, {"rom": "auto", "expandNumbers": True, "lastRtsMode": "software"})
+    # Cisza, ślad B80 przed opóźnionym =10, podział dłuższy niż timeout portu, urwana ramka.
+    for proby, ile in (([[]], 2), ([[(0, b"B80")], [(0, b"=1"), (0.075, b"0")]], 2),
+                       ([[(0, b"=1"), (0.075, b"0")]], 1), ([[(0, b"=1")]], 2)):
+        a.odebrane.clear()
+        _odpowiedzi(a, b"@=? ", *proby)
+        d = s.modul_sterownika.SynthDriver()
+        d.initSettings()
+        _sprawdz_liczby(d, a, True)
+        assert a.odebrane.count(b"@=? ") == ile, a.odebrane
+        assert a.odebrane.count(b"@L\r") == a.odebrane.count(b"@=1,") == a.odebrane.count(b"@J ") == 1
+        d.terminate()
+
+
+def rom_awaria_slotu_i_powrot():
+    s.modul_sterownika._ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS = 0.4
+    a = s.Apollo(jezyki=b"L10E000048002020103\r")
+    # Nieprawidłowa odpowiedź, slot spoza listy, brak odpowiedzi w bezczynności.
+    _odpowiedzi(a, b"@=? ", [(0, b"=X0")], [(0, b"=70")], [])
+    with unittest.TestCase().assertLogs(s.dziennik, level="INFO") as log:
+        d, _ = polacz({"COM3": (a, "")})
+        assert not d._shouldApplyPolishDigitFixes()
+        _sprawdz_liczby(d, a, False)
+        assert a.odebrane.count(b"@=? ") == 2, a.odebrane
+        s.czekaj(d._shouldApplyPolishDigitFixes, 3, "nie ponowiono pytania o aktywną kość")
+        _sprawdz_liczby(d, a, True)
+        assert a.odebrane.count(b"@=? ") == 4
+        assert a.odebrane.count(b"@L\r") == a.odebrane.count(b"@=1,") == a.odebrane.count(b"@J ") == 1
+        assert a.wyciszenia == 1
+        d.terminate()
+    assert sum("ROM target: 1" in wpis for wpis in log.output) == 1, log.output
+    assert sum("ROM not confirmed" in wpis for wpis in log.output) == 1, log.output
+    assert sum("confirmed ROM 1" in wpis for wpis in log.output) == 1, log.output
+
+
+def rom_opoznienie_przed_pierwsza_fraza():
+    a = s.Apollo(tryby=("software",), jezyki=_POLSKA_LISTA)
+    # Odpowiedź dopiero pod koniec czasu przewidzianego na ponowienie.
+    _odpowiedzi(a, b"@=? ", [], [(0.22, b"=10")])
+    s.ustaw({"COM3": (a, "")}, {"expandNumbers": True, "lastRtsMode": "software"})
+    d = s.modul_sterownika.SynthDriver()
+    try:
+        d.initSettings()
+        _sprawdz_liczby(d, a, True)
+        assert a.odebrane.count(b"@=? ") == 2 and a.odebrane.count(b"@=1,") == 1
+    finally:
+        d.terminate()
+
+
+def rom_spoznione_potwierdzenie():
+    a = s.Apollo()
+    # Po obu oknach odpowiedzi i po wysłaniu ustawień, nie na granicy ich czasu.
+    _odpowiedzi(a, b"@=? ", [(0.8, b"=20")], [])
+    d, _ = polacz({"COM1": (a, "")})
+    assert not d._shouldApplyPolishDigitFixes()
+    s.czekaj(d._shouldApplyPolishDigitFixes, 2, "spóźnione potwierdzenie z bieżącego portu")
+    _sprawdz_liczby(d, a, True)
+    assert a.odebrane.count(b"@=? ") == 2 and a.odebrane.count(b"@=2,") == 1
+    d.terminate()
+
+
+def rom_brak_i_obcy_slot():
+    for odpowiedz in (b"", b"=00", b"=10=20"):
+        a = s.Apollo()
+        _odpowiedzi(a, b"@=? ", [(0, odpowiedz)], [(0, odpowiedz)])
+        d, _ = polacz({"COM1": (a, "")}, {"rom": "2"})
+        assert a.rom == "2"
+        _sprawdz_liczby(d, a, False)
+        assert d._activeRom == ("1" if odpowiedz == b"=10=20" else None)
+        d.terminate()
+
+
+def rom_utrata_pierwszej_listy():
+    for rom in ("auto", "2", "1"):
+        a = s.Apollo()
+        _odpowiedzi(a, b"@L\r", [])
+        d, _ = polacz({"COM3": (a, "")}, {"rom": rom})
+        _sprawdz_liczby(d, a, rom != "1")
+        assert a.odebrane.count(b"@L\r") == 2 and a.odebrane.count(b"@=? ") == 1, a.odebrane
+        assert a.odebrane.count(b"@=") == 2 and a.odebrane.count(b"@J ") == 1, a.odebrane
+        assert a.rom == ("2" if rom == "auto" else rom)
+        d.terminate()
+
+
+def rom_awaria_listy_i_powrot():
+    s.modul_sterownika._ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS = 0.45
+    a = s.Apollo()
+    lista = s.LISTA_Z_URZADZENIA
+    _odpowiedzi(a, b"@L\r", [(0, b"L10E0000X8002020103\r")], [(0, b"L70E000048")], [],
+                [(0, lista[:2]), (0.08, lista[2:22]), (0.17, lista[22:])])
+    d, _ = polacz({"COM3": (a, "")})
+    _sprawdz_liczby(d, a, False)
+    assert a.rom is None and b"@=?" not in a.odebrane and a.odebrane.count(b"@L\r") == 2
+    s.czekaj(d._shouldApplyPolishDigitFixes, 3, "brak powrotu po utracie kolejnej listy")
+    _sprawdz_liczby(d, a, True)
+    assert a.odebrane.count(b"@L\r") == 4 and a.odebrane.count(b"@=? ") == 1
+    assert a.odebrane.count(b"@=2,") == a.odebrane.count(b"@J ") == 1
+    d.terminate()
+
+
+def rom_lista_w_trakcie_mowy():
+    a = s.Apollo(znaki_na_sekunde=20)
+    _odpowiedzi(a, b"@L\r", [], [(0.4, s.LISTA_Z_URZADZENIA * 2)])
+    d, _ = polacz({"COM1": (a, "")})
+    d.speak(["Jeszcze trwa pierwsza wypowiedź", s.IndexCommand(41)])
+    s.czekaj(lambda: bool(d._romInfoBySlot), 2, "brak spóźnionej listy")
+    assert a.rom is None and d._isSpeaking
+    kiedy, nr = s.indeks.zdarzenia.get(timeout=3)
+    assert nr == 41 and kiedy >= a.wypowiedziane[-1][1]
+    s.czekaj(d._shouldApplyPolishDigitFixes, 2, "nie zastosowano listy po wypowiedzi")
+    assert a.odebrane.count(b"@=2,") == a.odebrane.count(b"@=? ") == 1
+    d.terminate()
+
+
+def rom_powrot_miedzy_fragmentami():
+    # Czytaj wszystko nie zostawia 100 ms ciszy dla wątku zapisu. Sprawdzamy
+    # rzeczywiste bajty kolejnych fraz, nie stan już po zakończeniu lektury.
+    s.modul_sterownika._ROM_INFO_REQUEST_MIN_INTERVAL_SECONDS = 0.65
+    for pytanie in (b"@=? ", b"@L\r"):
+        a = s.Apollo(tryby=("software",), jezyki=_POLSKA_LISTA)
+        _odpowiedzi(a, pytanie, [], [])
+        d, _ = polacz({"COM3": (a, "")}, {"expandNumbers": True, "lastRtsMode": "software"})
+        try:
+            indeksy = s.czytaj_wszystko(d, ["123"] * 7, limit=8)
+            teksty = [t for _, _, t in a.wypowiedziane]
+            slowa = b"sto dwadzie\x9ecia trzy"
+            assert len(teksty) == 7 and teksty[0] == b"123" and teksty[-1] == slowa, teksty
+            pierwszy = teksty.index(slowa)
+            assert teksty == [b"123"] * pierwszy + [slowa] * (7 - pierwszy)
+            assert [i for _, i in indeksy] == list(range(1, 15))
+            assert a.odebrane.count(pytanie) == 3
+            assert a.odebrane.count(b"@=1,") == a.odebrane.count(b"@J ") == 1
+        finally:
+            d.terminate()
+
+
+def rom_zmiana_portu_i_literowanie():
+    a, b = s.Apollo(), s.Apollo(jezyki=_POLSKA_LISTA)
+    b.odpowiedz_rom = False
+    d, _ = polacz({"COM3": (a, ""), "COM4": (b, "")}, {"port": "COM3", "expandNumbers": True})
+    znak = s.modul_sterownika.CharacterModeCommand()
+    znak.state = True
+    d.speak([znak, "123", s.IndexCommand(1)])
+    s.koniec.zdarzenia.get(timeout=2)
+    assert a.wypowiedziane[-1][2] == b"123" and s.indeks.zdarzenia.get_nowait()[1] == 1
+    d._set_spellMode(True)
+    d.speak(["123", s.IndexCommand(2)])
+    s.koniec.zdarzenia.get(timeout=2)
+    assert a.wypowiedziane[-1][2] == b"123" and s.indeks.zdarzenia.get_nowait()[1] == 2
+    d._set_spellMode(False)
+    d._set_port("COM4")
+    s.czekaj(lambda: not d._needsSettingsSync, 3, "nie zmieniono portu")
+    _sprawdz_liczby(d, b, False)
+    assert b.rom == "1" and d._activeRom is None
+    d.terminate()
+
+
 def wariant_regionalny():
     a = s.Apollo(jezyki=b"L20E0" + b"00044002020505" + b"00001002020103\r")
     d, _ = polacz({"COM1": (a, "")}, jezyk="en_US")
