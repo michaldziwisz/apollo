@@ -2,9 +2,11 @@
 
 NVDA synthesizer driver for Dolphin Apollo 2 / PC 2 Card / Juno (serial).
 
-## Version 0.1.107
+## Version 0.1.108
 
-This release includes Kamil Żak’s work on USB serial adapters, background connection tests, ROM detection, continuous reading, Polish translation and the device simulator. It also improves device identification, speech synchronization, recovery after disconnection and text conversion. Keep a working software synthesizer available when setting up Apollo.
+After a restart or reconnection, Apollo could read Polish numbers digit by digit and mispronounce the digits 6 and 9. The driver now retries unanswered language queries and handles replies that arrive late or in fragments.
+
+This version builds on Kamil Żak’s work on USB serial adapters, background connection tests, ROM detection, continuous reading, Polish translation and the device simulator. Keep a working software synthesizer available when setting up Apollo.
 
 ## Build (from source)
 
@@ -61,6 +63,8 @@ synth switch/startup. You can configure the serial connection without switching 
 ## ROM/language detection
 
 The driver requests the language list (`@L` with carriage return) each time it connects. Automatic selection prefers the regional language of NVDA, then the base language. It leaves the device unchanged if there is no match. A manual selection is not migrated to Auto. Polish number expansion and digit fixes require both the language list and an active slot confirmed by `@=?`. The driver does not follow inline `LangChangeCommand` changes.
+
+Once Apollo confirms that Polish is active, the driver automatically restores the digit fixes and, if enabled, number expansion. This can happen between utterances during Say All, without restarting NVDA.
 
 Vulgar fractions such as ½ and 5½ are passed as `1/2` and `5 1/2`. Their pronunciation and Hypermode behavior depend on the language ROM.
 

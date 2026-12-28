@@ -1,3 +1,8 @@
+## 0.1.108
+
+- Fix an intermittent issue after startup or reconnection that caused Apollo to read Polish numbers digit by digit and mispronounce the digits 6 and 9.
+- Retry unanswered language queries and handle delayed or split replies. Once Apollo confirms that Polish is active, the driver restores the pronunciation rules without restarting NVDA, even during Say All.
+
 ## 0.1.107
 
 - Support software RTS switching for USB serial adapters, including Prolific. Remember the last working port and RTS mode. When a port is selected manually, check only that port.
