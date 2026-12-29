@@ -18,6 +18,7 @@ from speech.commands import (
 	CharacterModeCommand,
 	EndUtteranceCommand,
 	IndexCommand,
+	LangChangeCommand,
 	PitchCommand,
 )
 from synthDriverHandler import SynthDriver as BaseSynthDriver, VoiceInfo, synthDoneSpeaking, synthIndexReached
@@ -29,6 +30,7 @@ from .formants import (
 	get_formant_diff_commands,
 )
 from .connection import find_apollo, port_sort_key
+from .languages import get_charset, get_language
 from .indexing import decode_swapped_hex_byte, is_index_counter, remaining_marks
 from .protocol import (
 	CR as _CR,
@@ -38,7 +40,7 @@ from .protocol import (
 	MUTE as _MUTE,
 	NAK as _NAK,
 )
-from .text import encode_text, sanitize_text
+from .text import POLISH_CHARSET, encode_text, sanitize_text
 
 addonHandler.initTranslation()
 
@@ -248,7 +250,7 @@ _nvdaStartupAnnounced = False
 
 # Commands are bytes, text is paired with its expansion setting, None is a mark.
 # Encode only after the actual port, command variant and ROM have been selected.
-_SpeechPart = bytes | tuple[str, bool] | None
+_SpeechPart = bytes | tuple[str, bool, Optional[str]] | None
 
 
 @dataclass(frozen=True)
@@ -277,30 +279,6 @@ class _RomSlotInfo:
 	nvdaLanguage: Optional[str]
 
 
-_CALLING_CODE4_TO_NVDA_LANGUAGE: dict[str, str] = {
-	"0001": "en_US",
-	"0031": "nl_NL",
-	"0033": "fr_FR",
-	"0034": "es_ES",
-	"0039": "it_IT",
-	"0041": "de_CH",
-	"0043": "de_AT",
-	"0044": "en_GB",
-	"0045": "da_DK",
-	"0046": "sv_SE",
-	"0047": "nb_NO",
-	"0048": "pl_PL",
-	"0049": "de_DE",
-	"0055": "pt_BR",
-	"0351": "pt_PT",
-	"0353": "en_IE",
-	"0358": "fi_FI",
-	"0380": "uk_UA",
-	"0420": "cs_CZ",
-	"0421": "sk_SK",
-}
-
-
 def _normalizeNvdaLang(lang: str) -> str:
 	lang = (lang or "").strip()
 	lang = lang.replace("-", "_")
@@ -310,17 +288,6 @@ def _normalizeNvdaLang(lang: str) -> str:
 	if len(parts) == 1:
 		return parts[0].lower()
 	return f"{parts[0].lower()}_{parts[1].upper()}"
-
-
-def _apolloLanguageCodeToNvdaLanguage(languageCode: str) -> Optional[str]:
-	if not languageCode or len(languageCode) < 5 or not languageCode.isdigit():
-		return None
-	# Manual: first digit may disambiguate languages within same calling code (e.g. Welsh: 10044).
-	variantDigit = languageCode[0]
-	callingCode4 = languageCode[-4:]
-	if callingCode4 == "0044" and variantDigit == "1":
-		return "cy"
-	return _CALLING_CODE4_TO_NVDA_LANGUAGE.get(callingCode4)
 
 
 def _getLanguageDisplayName(nvdaLanguage: Optional[str], fallback: str) -> str:
@@ -539,6 +506,7 @@ class SynthDriver(BaseSynthDriver):
 	)
 	supportedCommands = {
 		IndexCommand,
+		LangChangeCommand,
 		BreakCommand,
 		CharacterModeCommand,
 		EndUtteranceCommand,
@@ -608,6 +576,8 @@ class SynthDriver(BaseSynthDriver):
 		self._romInfoLastRequest = 0.0
 		self._romQueryPending = False
 		self._activeRom: Optional[str] = None
+		# Last ROM queued on the wire. An empty string means a mute made it unknown.
+		self._speechRom: Optional[str] = None
 		self._romReply = threading.Event()
 		self._romListStarted = threading.Event()
 
@@ -829,6 +799,7 @@ class SynthDriver(BaseSynthDriver):
 				with self._romInfoLock:
 					self._romInfoBySlot.clear()
 					self._activeRom = None
+					self._speechRom = None
 					self._romQueryPending = False
 					self._romInfoLastRequest = 0.0
 				self._romReply.set()
@@ -1170,6 +1141,8 @@ class SynthDriver(BaseSynthDriver):
 					except Exception:
 						pass
 					try:
+						if self._speechRom is not None:
+							self._speechRom = ""
 						self._writeFull(ser, _MUTE + self._indexEnableCommand)
 						ser.flush()
 					except Exception:
@@ -1220,6 +1193,8 @@ class SynthDriver(BaseSynthDriver):
 									break
 								if hasList and not confirmRom(ser):
 									break
+								if rom:
+									self._speechRom = None
 							self._needsRomSwitch = False
 							if not hasList:
 								log.info("Apollo: ROM not confirmed (missing @L); retrying when idle")
@@ -1396,16 +1371,47 @@ class SynthDriver(BaseSynthDriver):
 						self._isWritingSpeech = False
 
 	def _encodeSpeech(self, parts: tuple[_SpeechPart, ...]) -> bytes:
-		polish = self._shouldApplyPolishDigitFixes()
+		with self._romInfoLock:
+			base = self._romInfoBySlot.get(self._activeRom)
+			languageRoms = self._languageRoms(base)
+
+		def forLanguage(language: Optional[str]) -> Optional[_RomSlotInfo]:
+			if not language or base is None:
+				return base
+			wanted = _normalizeNvdaLang(language)
+			if wanted in languageRoms:
+				return languageRoms[wanted]
+			root = wanted.split("_")[0]
+			return next((rom for name, rom in languageRoms.items() if name.split("_")[0] == root), base)
+
 		data = bytearray()
+		first = next((forLanguage(part[2]) for part in parts if isinstance(part, tuple)), None)
+		queuedSlot = base.slot if self._speechRom is None and base else self._speechRom
+		if first is not None and queuedSlot != first.slot:
+			# The previous write ended the line. Select before any leading indexes.
+			data.extend(f"@={first.slot}, ".encode("ascii"))
+			self._speechRom = first.slot
+		current = first
 		for part in parts:
 			if part is None:
 				data.extend(self._indexMarkCommand)
 			elif isinstance(part, bytes):
 				data.extend(part)
 			else:
-				text, expand = part
-				data.extend(encode_text(text, expand_numbers=expand and polish, apply_polish_digit_fixes=polish))
+				text, expand, language = part
+				rom = forLanguage(language)
+				if rom is not None and rom != current:
+					# Without CR, Apollo can lose the text after a ROM change.
+					data.extend(_CR + f"@={rom.slot}, ".encode("ascii"))
+					self._speechRom = rom.slot
+					current = rom
+				polish = rom is not None and rom.languageCode == "00048"
+				data.extend(encode_text(
+					text,
+					expand_numbers=expand and polish,
+					apply_polish_digit_fixes=polish,
+					charset=get_charset(rom.languageCode) if rom else POLISH_CHARSET,
+				))
 		return bytes(data) + _CR
 
 	def _failSpeech(self, generation: int) -> None:
@@ -2479,7 +2485,7 @@ class SynthDriver(BaseSynthDriver):
 
 			engineVersion = rec[6:10] if recordSize >= 10 else b""
 			languageVersion = rec[10:14] if recordSize >= 14 else b""
-			nvdaLanguage = _apolloLanguageCodeToNvdaLanguage(languageCode)
+			nvdaLanguage = get_language(languageCode)
 
 			parsed[slot] = _RomSlotInfo(
 				slot=slot,
@@ -2517,6 +2523,28 @@ class SynthDriver(BaseSynthDriver):
 		with self._romInfoLock:
 			info = self._romInfoBySlot.get(self._activeRom) if self._activeRom else None
 		return bool(info and info.languageCode == "00048")
+
+	def _languageRoms(self, base: Optional[_RomSlotInfo]) -> dict[str, _RomSlotInfo]:
+		"""Call with the ROM lock. Changing engine versions can reset Apollo."""
+		if base is None:
+			return {}
+		roms: dict[str, _RomSlotInfo] = {}
+		for rom in (base, *self._romInfoBySlot.values()):
+			if rom.nvdaLanguage and (
+				rom is base or (base.engineVersion.isdigit() and rom.engineVersion == base.engineVersion)
+			):
+				roms.setdefault(_normalizeNvdaLang(rom.nvdaLanguage), rom)
+		return roms
+
+	def _get_language(self) -> Optional[str]:
+		with self._romInfoLock:
+			base = self._romInfoBySlot.get(self._activeRom)
+			return base.nvdaLanguage if base else None
+
+	def _get_availableLanguages(self) -> set[str]:
+		with self._romInfoLock:
+			roms = self._languageRoms(self._romInfoBySlot.get(self._activeRom))
+			return {rom.nvdaLanguage for rom in roms.values() if rom.nvdaLanguage}
 
 	def speak(self, speechSequence):
 		# Some applications call NVDA's speech API repeatedly without cancelling the previous utterance.
@@ -2563,6 +2591,7 @@ class SynthDriver(BaseSynthDriver):
 		synthSpellMode = self._spellMode
 		pendingPitchBytes: Optional[bytes] = None
 		utteranceHasContent = False
+		speechLanguage = None
 
 
 		def flushText() -> None:
@@ -2577,7 +2606,7 @@ class SynthDriver(BaseSynthDriver):
 				if pendingPitchBytes is not None:
 					outputParts.append(pendingPitchBytes)
 					pendingPitchBytes = None
-				outputParts.append((text, self._expandNumbers and not (synthSpellMode or charModeActive)))
+				outputParts.append((text, self._expandNumbers and not (synthSpellMode or charModeActive), speechLanguage))
 
 		if self._needsSettingsSync:
 			self._queueSettingsSync()
@@ -2620,6 +2649,10 @@ class SynthDriver(BaseSynthDriver):
 				flushText()
 				outputParts.append(None)
 				indexes.append(item.index)
+			elif isinstance(item, LangChangeCommand):
+				if item.lang != speechLanguage:
+					flushText()
+					speechLanguage = item.lang
 			elif isinstance(item, CharacterModeCommand):
 				flushText()
 				if item.state:
