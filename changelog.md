@@ -1,3 +1,7 @@
+## Unreleased
+
+- Follow NVDA language changes on Apollo units with compatible language ROMs and encode each fragment for the selected ROM.
+
 ## 0.1.108
 
 - Fix an intermittent issue after startup or reconnection that caused Apollo to read Polish numbers digit by digit and mispronounce the digits 6 and 9.

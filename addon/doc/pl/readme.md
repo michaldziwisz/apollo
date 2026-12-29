@@ -16,6 +16,7 @@ Dodatek korzysta z szybkości 9600 bodów. Sam dobiera sposób sterowania linią
 ## Ustawienia mowy
 
 - **Kość językowa (ROM).** Opcja „Automatycznie (język NVDA)” wybiera najpierw regionalną odmianę języka NVDA, a następnie inny wariant tego języka. Jeśli urządzenie nie poda listy lub nie ma odpowiedniego języka, dodatek nie zmieni kości. Możesz też wybrać ją ręcznie. Aby wrócić do automatycznego wyboru, wybierz tę opcję na liście.
+- **Zmiana języka w tekście.** Po włączeniu automatycznej zmiany języka w NVDA dodatek używa kości pasującej do języka fragmentu, jeżeli Apollo ma taką kość i obie kości zgłaszają tę samą wersję silnika. Gdy brakuje odpowiedniej kości, fragment czyta kość podstawowa.
 - **Liczby.** Dopiero gdy urządzenie potwierdzi wybór polskiej kości, dodatek poprawia wymowę pojedynczych cyfr 6 i 9 oraz może zamieniać liczby na polskie słowa. Ułamki ½ i 5½ trafiają do syntezatora jako 1/2 i 5 1/2. Sposób ich odczytania zależy od kości i ustawień interpunkcji.
 - **Płynne czytanie ciągłe (eksperymentalne).** Domyślnie wyłączone. Po włączeniu sterownik częściej pyta urządzenie o postęp mowy. Nie zgłasza z wyprzedzeniem końca akapitu. W profilu z poprzednią wersją sprawdź stan tego pola, bo ustawienie mogło się zachować.
 - **Hypermode.** Syntezator może pomijać niektóre słowa. Działanie zależy od kości językowej.
