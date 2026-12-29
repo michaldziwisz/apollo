@@ -20,10 +20,10 @@ addon_info = AddonInfo(
 	addon_description=_(
 		"Adds support for Dolphin Apollo 2 / PC 2 Card / Juno serial speech synthesizers."
 	),
-	addon_version="0.1.108",
+	addon_version="0.1.109",
 	# Translators: What's new content for the add-on version to be shown in the add-on store.
 	addon_changelog=_(
-		"Fixed Polish number reading and pronunciation of the digits 6 and 9 after a restart or reconnection."
+		"Fixed Polish number inflection and large number names. Numbers longer than 60 digits are now read digit by digit."
 	),
 	addon_author="PomPa <Kontakt@napompuj.SE>, Kamil Żak",
 	addon_url="https://github.com/michaldziwisz/apollo",

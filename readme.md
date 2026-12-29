@@ -2,9 +2,9 @@
 
 NVDA synthesizer driver for Dolphin Apollo 2 / PC 2 Card / Juno (serial).
 
-## Version 0.1.108
+## Version 0.1.109
 
-After a restart or reconnection, Apollo could read Polish numbers digit by digit and mispronounce the digits 6 and 9. The driver now retries unanswered language queries and handles replies that arrive late or in fragments.
+Kamil Żak corrected Polish number forms such as “dwanaście tysięcy” and the scale names for numbers with 40 to 60 digits. Longer numbers are read digit by digit. Leading zeros are spoken separately and do not count towards the limit.
 
 This version builds on Kamil Żak’s work on USB serial adapters, background connection tests, ROM detection, continuous reading, Polish translation and the device simulator. Keep a working software synthesizer available when setting up Apollo.
 

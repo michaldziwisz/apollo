@@ -1,9 +1,9 @@
 # Polish translation for Apollo 2. Original catalog: Kamil Żak (0.1.106.8).
-# Updated for Apollo 2 0.1.108.
+# Updated for Apollo 2 0.1.109.
 msgid ""
 msgstr ""
-"Project-Id-Version: apollo2 0.1.108\n"
-"PO-Revision-Date: 2026-12-28 15:28+0100\n"
+"Project-Id-Version: apollo2 0.1.109\n"
+"PO-Revision-Date: 2026-12-29 17:25+0100\n"
 "Last-Translator: Apollo 2 contributors\n"
 "Language-Team: Polish\n"
 "Language: pl\n"
@@ -255,5 +255,5 @@ msgstr "Sterownik syntezatora Dolphin Apollo 2 (wersja współczesna)"
 msgid "Adds support for Dolphin Apollo 2 / PC 2 Card / Juno serial speech synthesizers."
 msgstr "Obsługuje syntezatory mowy Dolphin Apollo 2, PC 2 Card i Juno podłączone do portu szeregowego."
 
-msgid "Fixed Polish number reading and pronunciation of the digits 6 and 9 after a restart or reconnection."
-msgstr "Poprawiono odczytywanie liczb po polsku i wymowę cyfr 6 i 9 po restarcie lub ponownym połączeniu."
+msgid "Fixed Polish number inflection and large number names. Numbers longer than 60 digits are now read digit by digit."
+msgstr "Poprawiono odmianę liczebników, np. «dwanaście tysięcy», oraz nazwy dużych liczb. Liczby dłuższe niż 60 cyfr są odczytywane cyfra po cyfrze."
