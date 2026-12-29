@@ -1,3 +1,7 @@
+## Unreleased
+
+- Fix Polish number expansion for groups ending in 12, 13 or 14, including “dwanaście tysięcy” and “sto trzynaście milionów”. Correct the scale names for 40 to 60 digits. Read longer numbers digit by digit, keeping leading zeros separate.
+
 ## 0.1.108
 
 - Fix an intermittent issue after startup or reconnection that caused Apollo to read Polish numbers digit by digit and mispronounce the digits 6 and 9.

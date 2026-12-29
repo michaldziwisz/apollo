@@ -265,9 +265,19 @@ def dajOdmianeSekstyliona(znak):
  odmiana=dajOdmianeLiona('seksty', znak)
  return odmiana
 
+def dajOdmianeSekstyliarda(znak):
+ odmiana=''
+ odmiana=dajOdmianeLiarda('seksty', znak)
+ return odmiana
+
 def dajOdmianeSeptyliona(znak):
  odmiana=''
  odmiana=dajOdmianeLiona('septy', znak)
+ return odmiana
+
+def dajOdmianeSeptyliarda(znak):
+ odmiana=''
+ odmiana=dajOdmianeLiarda('septy', znak)
  return odmiana
 
 def dajOdmianeOktyliona(znak):
@@ -275,29 +285,19 @@ def dajOdmianeOktyliona(znak):
  odmiana=dajOdmianeLiona('okty', znak)
  return odmiana
 
+def dajOdmianeOktyliarda(znak):
+ odmiana=''
+ odmiana=dajOdmianeLiarda('okty', znak)
+ return odmiana
+
 def dajOdmianeNonyliona(znak):
  odmiana=''
  odmiana=dajOdmianeLiona('nony', znak)
  return odmiana
 
-def dajOdmianeDecyliona(znak):
+def dajOdmianeNonyliarda(znak):
  odmiana=''
- odmiana=dajOdmianeLiona('decy', znak)
- return odmiana
-
-def dajOdmianeUndecyliona(znak):
- odmiana=''
- odmiana=dajOdmianeLiona('undecy', znak)
- return odmiana
-
-def dajOdmianeDuodecyliona(znak):
- odmiana=''
- odmiana=dajOdmianeLiona('duodecy', znak)
- return odmiana
-
-def dajOdmianeCentyliona(znak):
- odmiana=''
- odmiana=dajOdmianeLiona('centy', znak)
+ odmiana=dajOdmianeLiarda('nony', znak)
  return odmiana
 
 def dajOdmianeTysiecy(znak, licznik):
@@ -328,19 +328,19 @@ def dajOdmianeTysiecy(znak, licznik):
   if licznik==11:
    odmiana=dajOdmianeSekstyliona(znak)
   if licznik==12:
-   odmiana=dajOdmianeSeptyliona(znak)
+   odmiana=dajOdmianeSekstyliarda(znak)
   if licznik==13:
-   odmiana=dajOdmianeOktyliona(znak)
+   odmiana=dajOdmianeSeptyliona(znak)
   if licznik==14:
-   odmiana=dajOdmianeNonyliona(znak)
+   odmiana=dajOdmianeSeptyliarda(znak)
   if licznik==15:
-   odmiana=dajOdmianeDecyliona(znak)
+   odmiana=dajOdmianeOktyliona(znak)
   if licznik==16:
-   odmiana=dajOdmianeUndecyliona(znak)
+   odmiana=dajOdmianeOktyliarda(znak)
   if licznik==17:
-   odmiana=dajOdmianeDuodecyliona(znak)
+   odmiana=dajOdmianeNonyliona(znak)
   if licznik==18:
-   odmiana=dajOdmianeCentyliona(znak)
+   odmiana=dajOdmianeNonyliarda(znak)
  return odmiana
 
 def dajGrupe(wartoscGrupy):
@@ -362,6 +362,9 @@ def podpiszGrupe(numerGrupy, wartoscGrupy):
   znak=dajZnakNapisu(wartoscGrupy, dajDlugoscNapisu(wartoscGrupy))
   if (not (napisySaTakieSame(wartoscGrupy, '1'))) and (znak=='1'):
    znak='0'
+  # 12, 13 and 14 take the same form as 5: "dwanaście tysięcy", but "dwadzieścia dwa tysiące".
+  if dajZnakNapisu(wartoscGrupy, dlugosc-1)=='1':
+   znak='0'
   napis=dajOdmianeTysiecy(znak, numerGrupy-2)
  return napis
 
@@ -373,6 +376,9 @@ def dajNapisZLiczbaWPostaciSlownej(napis):
  wartoscGrupy=''
  dlugosc=dajDlugoscNapisu(napis)
  if wartosciaNapisuJestPoprawnaLiczbaNaturalna(napis):
+  if dlugosc>60:
+   # There is no name for the first group, and leaving it out would give a wrong number.
+   return ' '.join(dajPostacSlownaJednejCyfry(znak) for znak in napis)
   ileGrup=int((dlugosc-1)/3)+1
   for numerGrupy in range(1, (ileGrup+1)):
    if napisySaTakieSame(napis, '0'):

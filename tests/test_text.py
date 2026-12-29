@@ -79,6 +79,39 @@ class TextTests(unittest.TestCase):
 		expanded = encode_text("Za 2 dni")
 		self.assertFalse(any(0x30 <= b <= 0x39 for b in expanded))
 
+	def test_polish_forms_of_large_numbers(self) -> None:
+		for number, expected in {
+			"1000": "tysiąc",
+			"2000": "dwa tysiące",
+			"5000": "pięć tysięcy",
+			"11000": "jedenaście tysięcy",
+			"12000": "dwanaście tysięcy",
+			"14000": "czternaście tysięcy",
+			"22000": "dwadzieścia dwa tysiące",
+			"112000": "sto dwanaście tysięcy",
+			"122000": "sto dwadzieścia dwa tysiące",
+			"1500352": "milion pięćset tysięcy trzysta pięćdziesiąt dwa",
+			"12332276": "dwanaście milionów trzysta trzydzieści dwa tysiące dwieście siedemdziesiąt sześć",
+			"13000000": "trzynaście milionów",
+			"23014000": "dwadzieścia trzy miliony czternaście tysięcy",
+			"213000000000": "dwieście trzynaście miliardów",
+			"2" + "0" * 36: "dwa sekstyliony",
+			"2" + "0" * 39: "dwa sekstyliardy",
+			"1" + "0" * 45: "septyliard",
+			"3" + "0" * 51: "trzy oktyliardy",
+			"5" + "0" * 57: "pięć nonyliardów",
+			"1" + "0" * 59: "sto nonyliardów",
+		}.items():
+			with self.subTest(number=number):
+				self.assertEqual(encode_text(number), encode_text(expected, expand_numbers=False))
+
+	def test_numbers_beyond_the_last_supported_group(self) -> None:
+		number = "12" + "0" * 59
+		self.assertEqual(encode_text(number), b"jeden dwa" + b" zero" * 59)
+		self.assertEqual(encode_text(number, expand_numbers=False), number.encode("ascii"))
+		# Leading zeros are spoken separately and do not count towards the limit.
+		self.assertEqual(encode_text("01" + "0" * 59).strip(), encode_text("zero sto nonyliardów"))
+
 	def test_encode_text_can_skip_number_expansion(self) -> None:
 		self.assertEqual(encode_text("1", expand_numbers=False), b"1")
 
