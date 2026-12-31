@@ -1,3 +1,7 @@
+## Unreleased
+
+- Follow NVDA language changes with compatible ROMs and supported character sets. Reselect the intended ROM after a rejected switch and apply Polish number rules to Polish ROM variants.
+
 ## 0.1.109
 
 - Fix Polish number expansion for groups ending in 12, 13 or 14, including “dwanaście tysięcy” and “sto trzynaście milionów”. Correct the scale names for 40 to 60 digits. Read longer numbers digit by digit, keeping leading zeros separate. Thanks to Kamil Żak (#10).
