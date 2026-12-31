@@ -62,7 +62,9 @@ synth switch/startup. You can configure the serial connection without switching 
 
 ## ROM/language detection
 
-The driver requests the language list (`@L` with carriage return) each time it connects. Automatic selection prefers the regional language of NVDA, then the base language. It leaves the device unchanged if there is no match. A manual selection is not migrated to Auto. Polish number expansion and digit fixes require both the language list and an active slot confirmed by `@=?`. The driver does not follow inline `LangChangeCommand` changes.
+The driver requests the language list (`@L` with carriage return) each time it connects. Automatic selection prefers the regional language of NVDA, then the base language. It leaves the device unchanged if there is no match. A manual selection is not migrated to Auto. The driver uses its confirmed base slot and the languages reported by Apollo to resolve NVDA language changes.
+
+With NVDA's automatic language switching enabled, the driver selects a compatible ROM for a tagged fragment. Switching to another ROM requires a known engine version shared with the base ROM. Only ROMs with a supported character set are selected automatically or reported to NVDA. Other ROMs remain available for manual selection. Missing languages fall back to the base ROM, which may omit unsupported characters. Text is encoded for the ROM that reads it. Polish number expansion and digit fixes apply to Polish fragments when their ROM is known.
 
 Once Apollo confirms that Polish is active, the driver automatically restores the digit fixes and, if enabled, number expansion. This can happen between utterances during Say All, without restarting NVDA.
 

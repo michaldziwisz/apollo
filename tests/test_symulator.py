@@ -718,6 +718,103 @@ def ponowienie_listy_w_bezczynnosci():
     d.terminate()
 
 
+def _powiedz(d, numer, *tekst):
+    d.speak([*tekst, s.IndexCommand(numer)])
+    s.czekaj(lambda: numer in [i for _, i in s.indeks.zdarzenia.queue], 5, "brak indeksu")
+
+
+def odrzucony_powrot_do_polskiego():
+    a = s.Apollo()
+    d, _ = polacz({"COM1": (a, "")})
+    try:
+        _powiedz(d, 1, s.LangChangeCommand("en"), "Hello")
+        a.odrzuc_slot = "2"
+        _powiedz(d, 2, "Powrot")
+        _powiedz(d, 3, "6")
+        _powiedz(d, 4, "9")
+        assert a.rom_tekstu == [
+            ("1", b"Hello"), ("1", b"Powrot"), ("2", b"sze\x9e\x8d"), ("2", b"dziewi\x91\x8d"),
+        ], a.rom_tekstu
+    finally:
+        d.terminate()
+
+
+def jezyki_bez_kodowania():
+    lista = b"L40E0" + b"".join(kod + b"002020103" for kod in (b"00048", b"00380", b"00020", b"00081")) + b"\r"
+    a = s.Apollo(jezyki=lista)
+    d, _ = polacz({"COM1": (a, "")})
+    try:
+        assert d._get_availableLanguages() == {"pl_PL"}
+        for numer, (lang, tekst) in enumerate((("uk_UA", "Привіт"), ("ar_EG", "مرحبا"), ("ja_JP", "日本語")), 1):
+            assert d._getRomForNvdaLanguage(lang) is None
+            _powiedz(d, numer, "A", s.LangChangeCommand(lang), tekst, s.LangChangeCommand(None), "B")
+        assert [(slot, data.split()) for slot, data in a.rom_tekstu] == [("1", [b"A", b"B"])] * 3, a.rom_tekstu
+        assert [i for _, i in s.indeks.zdarzenia.queue] == [1, 2, 3]
+    finally:
+        d.terminate()
+
+
+def wariant_polskiego_romu():
+    for kod in (b"00048", b"02048"):
+        a = s.Apollo(jezyki=s.LISTA_Z_URZADZENIA.replace(b"00048", kod))
+        d, _ = polacz({"COM1": (a, "")}, {"expandNumbers": True})
+        try:
+            _powiedz(d, 1, "12000")
+            d._set_expandNumbers(False)
+            _powiedz(d, 2, "6")
+            _powiedz(d, 3, "9")
+            assert a.rom_tekstu == [
+                ("2", s.modul_sterownika.encode_text("dwanaście tysięcy")),
+                ("2", b"sze\x9e\x8d"), ("2", b"dziewi\x91\x8d"),
+            ], a.rom_tekstu
+        finally:
+            d.terminate()
+
+
+def kolejnosc_jezykow():
+    a = s.Apollo()
+    d, _ = polacz({"COM1": (a, "")})
+    lang, index = s.LangChangeCommand, s.IndexCommand
+    try:
+        assert d._get_language() == "pl_PL"
+        assert d._get_availableLanguages() == {"pl_PL", "en_GB", "de_DE"}
+        d.speak([index(1), "Po polsku ", lang("en_US"), "then in English ", lang("de_AT"),
+                 "Käse ", lang(None), "i znów.", index(2)])
+        s.czekaj(lambda: not d._writeQueue.qsize() and len(a.rom_tekstu) >= 4, 5, "brak tekstu")
+        assert a.rom_tekstu == [
+            ("2", b"Po polsku"), ("1", b"then in English"), ("3", b"K\x84se"),
+            ("2", s.modul_sterownika.encode_text("i znów.")),
+        ], a.rom_tekstu
+        s.czekaj(lambda: 2 in [i for _, i in s.indeks.zdarzenia.queue], 5, "utracono indeks")
+        assert [i for _, i in s.indeks.zdarzenia.queue] == [1, 2]
+        d.speak([lang("en"), "A long sentence " * 7, index(3)])
+        s.czekaj(lambda: a.rom == "1", 3, "brak zmiany na angielski")
+        d.cancel()
+        d.speak(["Koniec.", index(4)])
+        s.czekaj(lambda: a.rom_tekstu[-1] == ("2", b"Koniec."), 4, "brak powrotu do polskiego")
+        s.czekaj(lambda: 4 in [i for _, i in s.indeks.zdarzenia.queue], 5, "utracono indeks po przerwaniu")
+    finally:
+        d.terminate()
+
+
+def nieznana_lub_rozna_wersja_silnika():
+    rom_lists = (
+        b"L2050" + b"0004800044\r",  # Two five-byte records with no engine information.
+        b"L20E0" + b"00048002020103" + b"00044002010505\r",
+    )
+    for roms in rom_lists:
+        a = s.Apollo(jezyki=roms)
+        d, _ = polacz({"COM1": (a, "")}, {"rom": "1"})
+        try:
+            assert d._get_availableLanguages() == {"pl_PL"}
+            a.odebrane.clear()
+            d.speak([s.LangChangeCommand("en"), "Hello.", s.IndexCommand(1)])
+            s.czekaj(lambda: a.rom_tekstu, 3, "brak tekstu")
+            assert a.rom_tekstu == [("1", b"Hello.")] and b"@=2," not in a.odebrane
+        finally:
+            d.terminate()
+
+
 TESTY = [n for n, f in list(globals().items()) if callable(f) and getattr(f, "__module__", "") == __name__
          and not n.startswith("_") and n != "polacz"]
 

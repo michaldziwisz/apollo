@@ -40,6 +40,9 @@ class Apollo:
         self.czekajace = 0  # znaczniki, po których nie było jeszcze tekstu ani CR
         self.znaczniki = []  # chwile, w których znacznik zostaje minięty
         self.wypowiedziane = []  # (początek, koniec, tekst)
+        self.odrzuc_slot = None
+        self.rom_tekstu = []
+        self.otwarty_wiersz = False
         self.odebrane = bytearray()
         self.rom = None
         self.odpowiedz_rom = True
@@ -76,6 +79,7 @@ class Apollo:
             return False
         teraz = time.monotonic() + self.opoznienie
         if b[0] == 0x18:
+            self.otwarty_wiersz = False
             self.wyciszenia += 1
             self.koniec_mowy, self.znaczniki, self.czekajace, self.po_wyciszeniu = 0.0, [], 0, True
             if self.wypowiedziane and self.wypowiedziane[-1][1] > teraz:
@@ -93,8 +97,11 @@ class Apollo:
                 poczatek = max(teraz + (self.rozruch if self.koniec_mowy < teraz else 0), self.koniec_mowy)
                 self.koniec_mowy = poczatek + len(tekst) / self.tempo
                 self.wypowiedziane.append((poczatek, self.koniec_mowy, tekst))
+                self.rom_tekstu.append((self.rom, tekst))
+                self.otwarty_wiersz = True
             if b and b[0] == 0x0D:
                 self._przepusc(teraz)
+                self.otwarty_wiersz = False
                 del b[0]
             return True
         if b[:3] in (b"@I?", b"@1?") and b[1:2] != self.wariant:
@@ -128,8 +135,16 @@ class Apollo:
             return True
         m = re.match(rb"@=(\d), ", b)
         if m:
+            if self.otwarty_wiersz:
+                raise AssertionError("ROM switch before end of line")
+            if self.odrzuc_slot == m[1].decode():
+                self.odrzuc_slot = None
+                odpowiedzi.append((teraz, b"\x15"))
+                del b[: m.end()]
+                return True
             self.rom = m[1].decode()
-            self.czekajace, self.po_wyciszeniu, self.znaczniki = 0, False, []
+            if self.koniec_mowy <= teraz:
+                self.czekajace, self.po_wyciszeniu, self.znaczniki = 0, False, []
             del b[: m.end()]
             return True
         m = re.match(rb"@[^I=L][^@\x18\r ]*[ ]", b)
@@ -290,6 +305,10 @@ class PitchCommand:
     def __init__(self, offset=0):
         self.offset, self.multiplier = offset, None
 
+class LangChangeCommand:
+    def __init__(self, lang):
+        self.lang = lang
+
 
 builtins._ = str
 KONFIG = Konfiguracja(speech={})
@@ -312,7 +331,7 @@ _modul("logHandler", log=dziennik)
 _modul("config", conf=KONFIG)
 _modul("languageHandler", getLanguage=lambda: JEZYK[0], getLanguageDescription=lambda j: j)
 _modul("speech", __path__=[])
-_modul("speech.commands", IndexCommand=IndexCommand, PitchCommand=PitchCommand,
+_modul("speech.commands", IndexCommand=IndexCommand, PitchCommand=PitchCommand, LangChangeCommand=LangChangeCommand,
        **{n: type(n, (), {}) for n in ("BreakCommand", "CharacterModeCommand", "EndUtteranceCommand")})
 _modul("synthDriverHandler", SynthDriver=SynthDriver, VoiceInfo=lambda *a: a, synthDoneSpeaking=koniec,
        synthIndexReached=indeks, getSynth=lambda: None)

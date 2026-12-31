@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from typing import Optional
 
 from . import numbers_pl
 
@@ -56,6 +57,27 @@ POLISH_TO_APOLLO_TRANSLATION = bytes.maketrans(
 
 
 _POLISH_LETTERS = frozenset("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ")
+#: Dolphin's number for the character set of the Polish ROM.
+POLISH_CHARSET = "123"
+# The Slovak ROM uses the character set of the Kamenický brothers, which Python does not know.
+_KAMENICKY = dict(zip("ČüéďäĎŤčěĚĹÍľĺÄÁÉžŽôöÓůÚýÖÜŠĽÝŘťáíóúňŇŮÔšřŕŔ", range(0x80, 0xAC)))
+_ALPHABETS = {"737": "GREEK", "855": "CYRILLIC"}
+
+
+def _encode_letter(char: str, charset: Optional[str]) -> Optional[bytes]:
+	"""The code of a letter outside ASCII, or None if a ROM with this character set does not know it."""
+	if charset == POLISH_CHARSET:
+		return char.encode("cp1250").translate(POLISH_TO_APOLLO_TRANSLATION) if char in _POLISH_LETTERS else None
+	if charset == "895":
+		return bytes((_KAMENICKY[char],)) if char in _KAMENICKY else None
+	if charset is None or not unicodedata.name(char, "").startswith(_ALPHABETS.get(charset, "LATIN")):
+		return None
+	if char == "ß" and charset == "437":
+		return None  # Dolphin does not list it for these languages. The same code is also beta.
+	try:
+		return char.encode(f"cp{charset}")
+	except UnicodeEncodeError:
+		return None
 
 # Insert the space before decomposition makes the numerator look like another
 # digit of the whole part (5½ or 5¹⁄₂). A bare slash in 15⁄16 needs no space.
@@ -95,21 +117,26 @@ _TYPOGRAPHY = str.maketrans(
 		"Æ": "AE",
 		"ø": "o",
 		"Ø": "O",
+		"ł": "l",
+		"Ł": "L",
 		"đ": "d",
 		"Đ": "D",
 	}
 )
 
 
-def replace_unsupported(text: str) -> str:
-	"""Keep ASCII and Polish letters; turn anything else into the closest readable text."""
+def replace_unsupported(text: str, charset: Optional[str] = POLISH_CHARSET) -> str:
+	"""Keep ASCII and the letters of the ROM; turn anything else into the closest readable text."""
 	if text.isascii():
 		return text
 	text = _FRACTION_BOUNDARY.sub(" ", text)
 	result = []
-	for char in text.translate(_TYPOGRAPHY):
-		if char.isascii() or char in _POLISH_LETTERS:
+	for char in text:
+		if char.isascii() or _encode_letter(char, charset) is not None:
 			result.append(char)
+			continue
+		if ord(char) in _TYPOGRAPHY:
+			result.append(_TYPOGRAPHY[ord(char)] or "")
 			continue
 		# NFKD uses U+2044 in fractions. Dropping it would turn ½ into 12.
 		decomposed = unicodedata.normalize("NFKD", char).replace("⁄", "/")
@@ -150,6 +177,7 @@ def encode_text(
 	expand_numbers: bool = True,
 	apply_polish_digit_fixes: bool = False,
 	command_char: str = "@",
+	charset: Optional[str] = POLISH_CHARSET,
 ) -> bytes:
 	# Workaround: some Apollo ROMs mispronounce isolated digits "6" and "9" (e.g. "szeszcz", "dziewęć").
 	# Only fix the digit-in-isolation case to avoid changing numbers in context (e.g. "66" or "Za 6 dni").
@@ -164,10 +192,13 @@ def encode_text(
 
 	if expand_numbers:
 		text = _INTEGER.sub(_expand_number, text)
-	text = replace_unsupported(unicodedata.normalize("NFC", text))
-	cp1250 = sanitize_text(text).encode("cp1250", "replace")
+	text = sanitize_text(replace_unsupported(unicodedata.normalize("NFC", text), charset))
+	if charset == POLISH_CHARSET:
+		payload = text.encode("cp1250", "replace").translate(POLISH_TO_APOLLO_TRANSLATION)
+	else:
+		payload = b"".join(char.encode("ascii") if char.isascii() else _encode_letter(char, charset) or b" " for char in text)
 	# Filter speech only, after the last translation. Never filter a protocol frame.
-	payload = _UNSAFE_BYTES.sub(b" ", cp1250.translate(POLISH_TO_APOLLO_TRANSLATION))
+	payload = _UNSAFE_BYTES.sub(b" ", payload)
 	if command_char != "@":
 		# Older ROMs allow @+c to select a different command character.
 		if len(command_char) != 1 or not "!" <= command_char <= "~":
